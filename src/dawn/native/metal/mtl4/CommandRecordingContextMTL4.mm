@@ -96,6 +96,12 @@ MaybeError CommandRecordingContextMTL4::Initialize() {
     mVertexArgTable = vertexTable.Get();
     mFragmentArgTable = fragmentTable.Get();
     mComputeArgTable = computeTable.Get();
+
+    mEncoderSyncFence = AcquireNSPRef([mDevice->GetMTLDevice() newFence]);
+    mResolveDoneFence = AcquireNSPRef([mDevice->GetMTLDevice() newFence]);
+    if (mEncoderSyncFence == nil || mResolveDoneFence == nil) {
+        return DAWN_UNRECOVERABLE_ERROR("Failed to allocate MTLFence for Metal 4 context.");
+    }
     return {};
 }
 
@@ -131,7 +137,15 @@ MaybeError CommandRecordingContextMTL4::EnsureActiveCommandBuffer() {
     DAWN_TRY_ASSIGN(allocator, pool->AcquireAllocator());
     DAWN_TRY_ASSIGN(commandBuffer, pool->AcquireCommandBuffer());
 
-    [*commandBuffer beginCommandBufferWithAllocator:allocator.Get()];
+    id<MTLLogState> logState = mDevice->GetMTLLogStateMTL4();
+    if (logState != nil) {
+        NSRef<MTL4CommandBufferOptions> options =
+            AcquireNSRef([[MTL4CommandBufferOptions alloc] init]);
+        (*options).logState = logState;
+        [*commandBuffer beginCommandBufferWithAllocator:allocator.Get() options:options.Get()];
+    } else {
+        [*commandBuffer beginCommandBufferWithAllocator:allocator.Get()];
+    }
     mActiveAllocator = allocator.Get();
     mActiveCommandBuffer = commandBuffer.Get();
     mActiveCommandBufferHasCommands = false;
@@ -183,6 +197,11 @@ ResultOrError<id<MTL4ComputeCommandEncoder>> CommandRecordingContextMTL4::Ensure
         if (enc == nil) {
             return DAWN_UNRECOVERABLE_ERROR("Failed to create MTL4ComputeCommandEncoder.");
         }
+        if (mHasPendingResolveFence) {
+            [enc waitForFence:mResolveDoneFence.Get()
+                beforeEncoderStages:MTLStageDispatch | MTLStageBlit];
+            mHasPendingResolveFence = false;
+        }
         [enc setArgumentTable:static_cast<id<MTL4ArgumentTable>>(mComputeArgTable.Get())];
         mCompute = enc;
         mCurrentEncoderId = mNextEncoderId++;
@@ -197,6 +216,9 @@ ResultOrError<id<MTL4ComputeCommandEncoder>> CommandRecordingContextMTL4::Ensure
 void CommandRecordingContextMTL4::EndCompute() {
     if (mCompute != nil) {
         id<MTL4ComputeCommandEncoder> enc = mCompute.Get();
+        [enc updateFence:mEncoderSyncFence.Get()
+            afterEncoderStages:MTLStageDispatch | MTLStageBlit];
+        mHasPendingEncoderSyncFence = true;
         [enc endEncoding];
         mCompute = nullptr;
         mInEncoder = false;
@@ -213,6 +235,11 @@ ResultOrError<id<MTL4RenderCommandEncoder>> CommandRecordingContextMTL4::BeginRe
         id<MTL4RenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:descriptor];
         if (enc == nil) {
             return DAWN_UNRECOVERABLE_ERROR("Failed to create MTL4RenderCommandEncoder.");
+        }
+        if (mHasPendingResolveFence) {
+            [enc waitForFence:mResolveDoneFence.Get()
+                beforeEncoderStages:MTLStageVertex | MTLStageFragment];
+            mHasPendingResolveFence = false;
         }
         [enc setArgumentTable:static_cast<id<MTL4ArgumentTable>>(mVertexArgTable.Get())
                      atStages:MTLRenderStageVertex];
@@ -231,6 +258,9 @@ ResultOrError<id<MTL4RenderCommandEncoder>> CommandRecordingContextMTL4::BeginRe
 void CommandRecordingContextMTL4::EndRender() {
     if (mRender != nil) {
         id<MTL4RenderCommandEncoder> enc = mRender.Get();
+        [enc updateFence:mEncoderSyncFence.Get()
+            afterEncoderStages:MTLStageVertex | MTLStageFragment];
+        mHasPendingEncoderSyncFence = true;
         [enc endEncoding];
         mRender = nullptr;
         mInEncoder = false;
@@ -240,6 +270,37 @@ void CommandRecordingContextMTL4::EndRender() {
 void CommandRecordingContextMTL4::EndActiveEncoder() {
     EndCompute();
     EndRender();
+}
+
+MaybeError CommandRecordingContextMTL4::WriteTimestamp(id<MTL4CounterHeap> heap, NSUInteger index) {
+    EndActiveEncoder();
+    DAWN_TRY(EnsureActiveCommandBuffer());
+    id<MTL4CommandBuffer> cb = mActiveCommandBuffer.Get();
+    [cb writeTimestampIntoHeap:heap atIndex:index];
+    mActiveCommandBufferHasCommands = true;
+    mNeedsSubmit = true;
+    mUsed = true;
+    return {};
+}
+
+MaybeError CommandRecordingContextMTL4::ResolveCounterHeap(id<MTL4CounterHeap> heap,
+                                                           NSRange range,
+                                                           MTL4BufferRange destinationRange) {
+    EndActiveEncoder();
+    DAWN_TRY(EnsureActiveCommandBuffer());
+    id<MTL4CommandBuffer> cb = mActiveCommandBuffer.Get();
+    id<MTLFence> waitFence = mHasPendingEncoderSyncFence ? mEncoderSyncFence.Get() : nil;
+    [cb resolveCounterHeap:heap
+                 withRange:range
+                intoBuffer:destinationRange
+                 waitFence:waitFence
+               updateFence:mResolveDoneFence.Get()];
+    mHasPendingEncoderSyncFence = false;
+    mHasPendingResolveFence = true;
+    mActiveCommandBufferHasCommands = true;
+    mNeedsSubmit = true;
+    mUsed = true;
+    return {};
 }
 
 void CommandRecordingContextMTL4::WaitForSharedEvent(id<MTLSharedEvent> sharedEvent,

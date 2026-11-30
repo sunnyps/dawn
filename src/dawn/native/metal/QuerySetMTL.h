@@ -35,6 +35,8 @@
 #include "partition_alloc/pointers/raw_ptr.h"
 #include "src/dawn/common/NSRef.h"
 #include "src/dawn/native/QuerySet.h"
+#include "src/dawn/native/metal/mtl4/CounterHeapAllocatorMTL4.h"
+#include "src/dawn/native/metal/mtl4/Metal4Availability.h"
 
 namespace dawn::native::metal {
 
@@ -81,6 +83,10 @@ class QuerySet final : public QuerySetBase {
     id<MTLBuffer> GetVisibilityBuffer() const;
     id<MTLCounterSampleBuffer> GetCounterSampleBuffer() const;
     uint32_t GetSampleIndex(QueryIndex queryIndex) const;
+#if DAWN_METAL4_ENABLED
+    DAWN_METAL4_API_AVAILABLE id<MTL4CounterHeap> GetCounterHeapMTL4() const;
+    uint32_t GetCounterHeapIndexMTL4(QueryIndex queryIndex) const;
+#endif
 
   private:
     using QuerySetBase::QuerySetBase;
@@ -95,6 +101,11 @@ class QuerySet final : public QuerySetBase {
 
     CounterSampleBufferAllocator::Allocation mCounterSampleBufferAllocation;
     id<MTLCounterSampleBuffer> mCounterSampleBuffer = nullptr;
+#if DAWN_METAL4_ENABLED
+    CounterHeapAllocatorMTL4::Allocation mCounterHeapAllocationMTL4;
+    // Non-nil when this QuerySet owns a dedicated labeled MTL4CounterHeap outside the pool.
+    NSPRef<id> mOwnedCounterHeapMTL4;
+#endif
 };
 
 }  // namespace dawn::native::metal

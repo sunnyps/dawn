@@ -51,6 +51,7 @@ struct KalmanInfo;
 class CounterSampleBufferAllocator;
 #if DAWN_METAL4_ENABLED
 class CommandAllocatorPoolMTL4;
+class CounterHeapAllocatorMTL4;
 class InlineUploadBufferMTL4;
 class ResidencyManagerMTL4;
 #endif
@@ -76,6 +77,9 @@ class Device final : public DeviceBase {
     ResidencyManagerMTL4* GetResidencyManagerMTL4() const;
     CommandAllocatorPoolMTL4* GetCommandAllocatorPoolMTL4() const;
     InlineUploadBufferMTL4* GetInlineUploadBufferMTL4() const;
+    CounterHeapAllocatorMTL4* GetCounterHeapAllocatorMTL4() const;
+    DAWN_METAL4_API_AVAILABLE id<MTL4Compiler> GetMTL4Compiler() const;
+    DAWN_METAL4_API_AVAILABLE id<MTLLogState> GetMTLLogStateMTL4() const;
 #endif
 
     MaybeError CopyFromStagingToBuffer(BufferBase* source,
@@ -192,6 +196,10 @@ class Device final : public DeviceBase {
     Ref<ResidencyManagerMTL4> mResidencyManagerMTL4;
     Ref<CommandAllocatorPoolMTL4> mCommandAllocatorPoolMTL4;
     Ref<InlineUploadBufferMTL4> mInlineUploadBufferMTL4;
+    std::unique_ptr<CounterHeapAllocatorMTL4> mCounterHeapAllocatorMTL4;
+    // Stored as type-erased `id` to avoid -Wunguarded-availability-new in Device::~Device().
+    NSPRef<id> mMtl4Compiler;
+    NSPRef<id> mMtl4LogState;
 #endif
 };
 

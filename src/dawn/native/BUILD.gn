@@ -764,6 +764,8 @@ source_set("sources") {
       "metal/mtl4/CommandBufferMTL4.mm",
       "metal/mtl4/CommandRecordingContextMTL4.h",
       "metal/mtl4/CommandRecordingContextMTL4.mm",
+      "metal/mtl4/CounterHeapAllocatorMTL4.h",
+      "metal/mtl4/CounterHeapAllocatorMTL4.mm",
       "metal/mtl4/ImmediatesTrackerMTL4.h",
       "metal/mtl4/InlineUploadBufferMTL4.h",
       "metal/mtl4/InlineUploadBufferMTL4.mm",

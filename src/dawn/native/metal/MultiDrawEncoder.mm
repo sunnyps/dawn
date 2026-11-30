@@ -27,10 +27,18 @@
 
 #include "src/dawn/native/metal/MultiDrawEncoder.h"
 
+#include <algorithm>
+#include <cstddef>
+
+#include "src/dawn/common/Span.h"
 #include "src/dawn/common/Strings.h"
 #include "src/dawn/native/RenderPipeline.h"
 #include "src/dawn/native/ToBackend.h"
 #include "src/dawn/native/metal/BufferMTL.h"
+#include "src/dawn/native/metal/mtl4/BarrierTrackerMTL4.h"
+#include "src/dawn/native/metal/mtl4/CommandRecordingContextMTL4.h"
+#include "src/dawn/native/metal/mtl4/InlineUploadBufferMTL4.h"
+#include "src/dawn/native/metal/mtl4/ResidencyManagerMTL4.h"
 
 namespace {
 constexpr const char* kShaderSource = "#include <metal_stdlib>\n" DAWN_MULTILINE(
@@ -252,7 +260,35 @@ MaybeError MultiDrawConverterPipeline::Initialize(DeviceBase* device) {
     DAWN_ASSERT(convertFunc != nil);
 
     mArgumentEncoder = [convertFunc newArgumentEncoderWithBufferIndex:0];
-    mPipeline = [mtlDevice newComputePipelineStateWithFunction:convertFunc error:&error];
+#if DAWN_METAL4_ENABLED
+    if (ToBackend(device)->UseMetal4()) {
+        if (@available(macOS 26.0, iOS 26.0, tvOS 26.0, visionOS 26.0, *)) {
+            NSRef<MTL4LibraryFunctionDescriptor> libFuncDesc =
+                AcquireNSRef([[MTL4LibraryFunctionDescriptor alloc] init]);
+            (*libFuncDesc).library = lib;
+            (*libFuncDesc).name = @"convertMultiDrawIndirect";
+
+            NSRef<MTL4SpecializedFunctionDescriptor> specFuncDesc =
+                AcquireNSRef([[MTL4SpecializedFunctionDescriptor alloc] init]);
+            (*specFuncDesc).functionDescriptor = libFuncDesc.Get();
+            (*specFuncDesc).constantValues = funcConstants;
+
+            NSRef<MTL4ComputePipelineDescriptor> pipelineDesc =
+                AcquireNSRef([[MTL4ComputePipelineDescriptor alloc] init]);
+            (*pipelineDesc).computeFunctionDescriptor = specFuncDesc.Get();
+            (*pipelineDesc).label = @"Dawn_MTL4MultiDrawConverterPipeline";
+
+            id<MTL4Compiler> compiler = ToBackend(device)->GetMTL4Compiler();
+            mPipeline =
+                AcquireNSPRef([compiler newComputePipelineStateWithDescriptor:pipelineDesc.Get()
+                                                          compilerTaskOptions:nil
+                                                                        error:&error]);
+        }
+    }
+#endif
+    if (mPipeline == nil && error == nil) {
+        mPipeline = [mtlDevice newComputePipelineStateWithFunction:convertFunc error:&error];
+    }
 
     if (error != nullptr) {
         return DAWN_UNRECOVERABLE_ERROR("Error creating multi draw converter compute pipeline:%s",
@@ -397,4 +433,173 @@ void ExecuteMultiDraw(const MultiDrawExecutionData& data, id<MTLRenderCommandEnc
     [encoder executeCommandsInBuffer:data.mIndirectCommandBuffer.Get()
                            withRange:NSMakeRange(0, data.mMaxDrawCount)];
 }
+
+#if DAWN_METAL4_ENABLED
+ResultOrError<std::vector<MultiDrawExecutionData>> PrepareMultiDrawsMTL4(
+    DeviceBase* deviceBase,
+    CommandRecordingContextMTL4* commandContext,
+    const std::vector<IndirectDrawMetadata::IndirectMultiDraw>& multiDraws) {
+    Device* device = ToBackend(deviceBase);
+    InternalPipelineStore* store = device->GetInternalPipelineStore();
+
+    if (store->multidrawICBConverterPipeline == nullptr) {
+        DAWN_TRY_ASSIGN(store->multidrawICBConverterPipeline,
+                        MultiDrawConverterPipeline::Create(device));
+    }
+
+    MultiDrawConverterPipeline* pipelineStore =
+        reinterpret_cast<MultiDrawConverterPipeline*>(store->multidrawICBConverterPipeline.Get());
+
+    id<MTLComputePipelineState> pipeline = pipelineStore->GetMTLPipeline();
+    id<MTLArgumentEncoder> argEnc = pipelineStore->GetMTLArgumentEncoder();
+
+    id<MTL4ComputeCommandEncoder> encoder;
+    DAWN_TRY_ASSIGN(encoder, commandContext->EnsureCompute());
+    id<MTL4ArgumentTable> computeArgTable = commandContext->GetComputeArgumentTable();
+    InlineUploadBufferMTL4* uploadBuffer = device->GetInlineUploadBufferMTL4();
+    ResidencyManagerMTL4* residency = device->GetResidencyManagerMTL4();
+    id<MTLDevice> mtlDevice = device->GetMTLDevice();
+
+    std::vector<MultiDrawExecutionData> outExecutionData;
+    outExecutionData.reserve(multiDraws.size());
+
+    for (const auto& draw : multiDraws) {
+        MultiDrawExecutionData& drawData = outExecutionData.emplace_back();
+        drawData.mMaxDrawCount = draw.cmd->maxDrawCount;
+
+        if (draw.cmd->maxDrawCount == 0) {
+            continue;
+        }
+
+        Buffer* indirectBuffer = ToBackend(draw.cmd->indirectBuffer.Get());
+        Buffer* drawCountBuffer = draw.cmd->drawCountBuffer != nullptr
+                                      ? ToBackend(draw.cmd->drawCountBuffer.Get())
+                                      : nullptr;
+        Buffer* indexBuffer = draw.indexBuffer != nullptr ? ToBackend(draw.indexBuffer) : nullptr;
+
+        indirectBuffer->TrackUsage();
+        if (drawCountBuffer != nullptr) {
+            drawCountBuffer->TrackUsage();
+        }
+        if (indexBuffer != nullptr) {
+            indexBuffer->TrackUsage();
+        }
+
+        // Create an untracked private indirect command buffer and keep it resident until the
+        // current pending submission finishes on the GPU.
+        NSRef<MTLIndirectCommandBufferDescriptor> descriptorRef =
+            AcquireNSRef([[MTLIndirectCommandBufferDescriptor alloc] init]);
+        MTLIndirectCommandBufferDescriptor* descriptor = descriptorRef.Get();
+        descriptor.commandTypes = draw.type == IndirectDrawMetadata::DrawType::Indexed
+                                      ? MTLIndirectCommandTypeDrawIndexed
+                                      : MTLIndirectCommandTypeDraw;
+        descriptor.inheritBuffers = true;
+        descriptor.inheritPipelineState = true;
+
+        drawData.mIndirectCommandBuffer = AcquireNSPRef([mtlDevice
+            newIndirectCommandBufferWithDescriptor:descriptor
+                                   maxCommandCount:draw.cmd->maxDrawCount
+                                           options:MTLResourceStorageModePrivate |
+                                                   MTLResourceHazardTrackingModeUntracked]);
+        if (drawData.mIndirectCommandBuffer == nil) {
+            return DAWN_UNRECOVERABLE_ERROR(
+                "Error creating an indirect command buffer for Metal 4 multi draw");
+        }
+
+        if (residency != nullptr) {
+            residency->AddAllocation(drawData.mIndirectCommandBuffer.Get());
+            // Deferred removal retains the ICB and keeps it resident until the pending serial
+            // finishes executing on the GPU.
+            residency->RemoveAllocationDeferred(drawData.mIndirectCommandBuffer.Get());
+        }
+
+        // Encode the converter shader's argument buffer into the resident inline upload slab.
+        InlineUploadBufferMTL4::Allocation argAlloc;
+        const size_t argAlignment = std::max<size_t>(argEnc.alignment, 16);
+        DAWN_TRY_ASSIGN(argAlloc, uploadBuffer->AllocateRegion(argEnc.encodedLength, argAlignment));
+
+        [argEnc setArgumentBuffer:argAlloc.buffer offset:argAlloc.offset];
+        [argEnc setIndirectCommandBuffer:drawData.mIndirectCommandBuffer.Get() atIndex:0];
+        [argEnc setBuffer:indirectBuffer->GetMTLBuffer() offset:draw.cmd->indirectOffset atIndex:1];
+        if (indexBuffer != nullptr) {
+            [argEnc setBuffer:indexBuffer->GetMTLBuffer()
+                       offset:draw.indexBufferOffsetInBytes
+                      atIndex:2];
+        }
+        if (drawCountBuffer != nullptr) {
+            [argEnc setBuffer:drawCountBuffer->GetMTLBuffer()
+                       offset:draw.cmd->drawCountOffset
+                      atIndex:3];
+        }
+
+        Constants constants;
+        constants.maxDrawCount = draw.cmd->maxDrawCount;
+        constants.flags = 0;
+        constants.primitiveType = GetPrimitiveType(draw.topology);
+        constants.numIndexBufferElementsAfterOffsetLow = 0;
+        constants.numIndexBufferElementsAfterOffsetHigh = 0;
+
+        if (drawCountBuffer != nullptr) {
+            constants.flags |= kDrawCountBuffer;
+        }
+
+        if (draw.type == IndirectDrawMetadata::DrawType::Indexed) {
+            constants.flags |= kIndexedDraw;
+
+            const size_t formatSize = IndexFormatSize(draw.indexFormat);
+            uint64_t numIndexElements = draw.indexBufferSize / formatSize;
+
+            if (draw.indexFormat == wgpu::IndexFormat::Uint16) {
+                constants.flags |= kIndexType16;
+            }
+
+            constants.numIndexBufferElementsAfterOffsetLow =
+                static_cast<uint32_t>(numIndexElements & 0xFFFFFFFF);
+            constants.numIndexBufferElementsAfterOffsetHigh =
+                static_cast<uint32_t>((numIndexElements >> 32) & 0xFFFFFFFF);
+        }
+
+        uint64_t constantsGpuAddr = 0;
+        DAWN_TRY_ASSIGN(constantsGpuAddr,
+                        uploadBuffer->Allocate(Span<const std::byte>(
+                            reinterpret_cast<const std::byte*>(&constants), sizeof(Constants))));
+
+        // Synchronize input buffers for compute dispatch reads.
+        const uint64_t encoderId = commandContext->GetCurrentEncoderId();
+        mtl4::TransitionBufferForStages(encoder, encoderId, indirectBuffer,
+                                        mtl4::Metal4Stages::Dispatch, mtl4::Metal4Stages::None);
+        if (drawCountBuffer != nullptr) {
+            mtl4::TransitionBufferForStages(encoder, encoderId, drawCountBuffer,
+                                            mtl4::Metal4Stages::Dispatch, mtl4::Metal4Stages::None);
+        }
+        if (indexBuffer != nullptr) {
+            mtl4::TransitionBufferForStages(encoder, encoderId, indexBuffer,
+                                            mtl4::Metal4Stages::Dispatch, mtl4::Metal4Stages::None);
+        }
+
+        [computeArgTable setAddress:argAlloc.gpuAddress atIndex:0];
+        [computeArgTable setAddress:constantsGpuAddr atIndex:1];
+        [encoder setComputePipelineState:pipeline];
+
+        const uint32_t threadExecutionWidth = static_cast<uint32_t>(pipeline.threadExecutionWidth);
+        const uint32_t threadgroupCount =
+            (draw.cmd->maxDrawCount + threadExecutionWidth - 1) / threadExecutionWidth;
+
+        [encoder dispatchThreadgroups:MTLSizeMake(threadgroupCount, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(threadExecutionWidth, 1, 1)];
+    }
+
+    return std::move(outExecutionData);
+}
+
+void ExecuteMultiDrawMTL4(const MultiDrawExecutionData& data,
+                          id<MTL4RenderCommandEncoder> encoder) {
+    if (data.mMaxDrawCount == 0 || data.mIndirectCommandBuffer == nil) {
+        return;
+    }
+    [encoder executeCommandsInBuffer:data.mIndirectCommandBuffer.Get()
+                           withRange:NSMakeRange(0, data.mMaxDrawCount)];
+}
+#endif
+
 }  // namespace dawn::native::metal

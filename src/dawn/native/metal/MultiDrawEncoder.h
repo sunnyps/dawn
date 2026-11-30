@@ -36,9 +36,14 @@
 #include "src/dawn/native/IndirectDrawMetadata.h"
 #include "src/dawn/native/InternalPipelineStore.h"
 #include "src/dawn/native/metal/DeviceMTL.h"
+#include "src/dawn/native/metal/mtl4/Metal4Availability.h"
 #include "src/utils/non_copyable.h"
 
 namespace dawn::native::metal {
+
+#if DAWN_METAL4_ENABLED
+class CommandRecordingContextMTL4;
+#endif
 
 // This is a class that encloses the pipeline and argument encoder for the multi-draw converter
 // compute pass. It acts as a cache for the pipeline and the argument encoder, so that they are
@@ -72,6 +77,16 @@ ResultOrError<std::vector<MultiDrawExecutionData>> PrepareMultiDraws(
     const std::vector<IndirectDrawMetadata::IndirectMultiDraw>& multiDraws);
 
 void ExecuteMultiDraw(const MultiDrawExecutionData& data, id<MTLRenderCommandEncoder> encoder);
+
+#if DAWN_METAL4_ENABLED
+DAWN_METAL4_API_AVAILABLE ResultOrError<std::vector<MultiDrawExecutionData>> PrepareMultiDrawsMTL4(
+    DeviceBase* device,
+    CommandRecordingContextMTL4* commandContext,
+    const std::vector<IndirectDrawMetadata::IndirectMultiDraw>& multiDraws);
+
+DAWN_METAL4_API_AVAILABLE void ExecuteMultiDrawMTL4(const MultiDrawExecutionData& data,
+                                                    id<MTL4RenderCommandEncoder> encoder);
+#endif
 
 }  // namespace dawn::native::metal
 #endif  // SRC_DAWN_NATIVE_METAL_MULTIDRAWENCODER_H_

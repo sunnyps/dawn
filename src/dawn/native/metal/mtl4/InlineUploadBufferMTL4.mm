@@ -78,24 +78,26 @@ ResultOrError<InlineUploadBufferMTL4::Slab> InlineUploadBufferMTL4::CreateSlab(s
     }
 }
 
-ResultOrError<uint64_t> InlineUploadBufferMTL4::Allocate(Span<const std::byte> data,
-                                                         size_t alignment) {
+ResultOrError<InlineUploadBufferMTL4::Allocation> InlineUploadBufferMTL4::AllocateRegion(
+    size_t size,
+    size_t alignment) {
     DAWN_ASSERT(IsPowerOfTwo(alignment));
-    const size_t requestSize = std::max<size_t>(data.size(), 1);
+    const size_t requestSize = std::max<size_t>(size, 1);
 
     // First try to allocate from the current slab or a cached free slab under the lock.
-    std::optional<uint64_t> address;
+    std::optional<Allocation> result;
     mState.Use([&](auto state) {
         if (state->currentSlab.has_value()) {
             size_t alignedOffset = Align(state->currentOffset, alignment);
             if (alignedOffset + requestSize <= state->currentSlab->size) {
-                if (!data.empty()) {
-                    std::memcpy(
-                        static_cast<std::byte*>(state->currentSlab->mappedPtr) + alignedOffset,
-                        data.data(), data.size());
-                }
+                Allocation alloc;
+                alloc.buffer = state->currentSlab->buffer.Get();
+                alloc.offset = alignedOffset;
+                alloc.mappedPtr =
+                    static_cast<std::byte*>(state->currentSlab->mappedPtr) + alignedOffset;
+                alloc.gpuAddress = state->currentSlab->gpuAddress + alignedOffset;
                 state->currentOffset = alignedOffset + requestSize;
-                address = state->currentSlab->gpuAddress + alignedOffset;
+                result = alloc;
                 return;
             }
             state->usedSlabs.push_back(std::move(*state->currentSlab));
@@ -107,37 +109,50 @@ ResultOrError<uint64_t> InlineUploadBufferMTL4::Allocate(Span<const std::byte> d
             if (it->size >= requestSize) {
                 Slab slab = std::move(*it);
                 state->freeSlabs.erase(it);
-                if (!data.empty()) {
-                    std::memcpy(slab.mappedPtr, data.data(), data.size());
-                }
-                address = slab.gpuAddress;
+                Allocation alloc;
+                alloc.buffer = slab.buffer.Get();
+                alloc.offset = 0;
+                alloc.mappedPtr = slab.mappedPtr;
+                alloc.gpuAddress = slab.gpuAddress;
                 state->currentOffset = requestSize;
                 state->currentSlab = std::move(slab);
+                result = alloc;
                 return;
             }
         }
     });
 
-    if (address.has_value()) {
-        return *address;
+    if (result.has_value()) {
+        return *result;
     }
 
     // Allocate a new slab outside the state mutex.
     Slab newSlab;
     DAWN_TRY_ASSIGN(newSlab, CreateSlab(requestSize));
 
-    return mState.Use([&](auto state) -> uint64_t {
+    return mState.Use([&](auto state) -> Allocation {
         if (state->currentSlab.has_value()) {
             state->usedSlabs.push_back(std::move(*state->currentSlab));
         }
-        if (!data.empty()) {
-            std::memcpy(newSlab.mappedPtr, data.data(), data.size());
-        }
-        uint64_t gpuAddr = newSlab.gpuAddress;
+        Allocation alloc;
+        alloc.buffer = newSlab.buffer.Get();
+        alloc.offset = 0;
+        alloc.mappedPtr = newSlab.mappedPtr;
+        alloc.gpuAddress = newSlab.gpuAddress;
         state->currentOffset = requestSize;
         state->currentSlab = std::move(newSlab);
-        return gpuAddr;
+        return alloc;
     });
+}
+
+ResultOrError<uint64_t> InlineUploadBufferMTL4::Allocate(Span<const std::byte> data,
+                                                         size_t alignment) {
+    Allocation alloc;
+    DAWN_TRY_ASSIGN(alloc, AllocateRegion(data.size(), alignment));
+    if (!data.empty()) {
+        std::memcpy(alloc.mappedPtr, data.data(), data.size());
+    }
+    return alloc.gpuAddress;
 }
 
 void InlineUploadBufferMTL4::FinishSubmission(ExecutionSerial serial) {

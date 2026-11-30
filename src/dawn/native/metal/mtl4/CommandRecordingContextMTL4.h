@@ -111,6 +111,8 @@ class CommandRecordingContextMTL4 : NonMovable {
 
     // Monotonic encoder ID for the currently active encoder (>= 1).
     uint64_t GetCurrentEncoderId() const { return mCurrentEncoderId; }
+    // Reserves a fresh monotonic encoder ID for non-encoder GPU writes (e.g., resolveCounterHeap).
+    uint64_t ReserveEncoderId() { return mNextEncoderId++; }
 
     // Reusable per-stage argument tables (bound automatically when an encoder begins).
     DAWN_METAL4_API_AVAILABLE id<MTL4ArgumentTable> GetVertexArgumentTable() const {
@@ -122,6 +124,12 @@ class CommandRecordingContextMTL4 : NonMovable {
     DAWN_METAL4_API_AVAILABLE id<MTL4ArgumentTable> GetComputeArgumentTable() const {
         return mComputeArgTable.Get();
     }
+
+    // Command-buffer-level timestamp write and counter heap resolution.
+    DAWN_METAL4_API_AVAILABLE MaybeError WriteTimestamp(id<MTL4CounterHeap> heap, NSUInteger index);
+    DAWN_METAL4_API_AVAILABLE MaybeError ResolveCounterHeap(id<MTL4CounterHeap> heap,
+                                                            NSRange range,
+                                                            MTL4BufferRange destinationRange);
 
     // Queue-level synchronization helpers. Any already-encoded commands are closed and queued
     // before the wait operation so subsequent commands execute strictly after the wait.
@@ -153,6 +161,13 @@ class CommandRecordingContextMTL4 : NonMovable {
     NSPRef<id> mVertexArgTable;
     NSPRef<id> mFragmentArgTable;
     NSPRef<id> mComputeArgTable;
+
+    // Reusable queue-scoped fences synchronizing encoders with command-buffer-level
+    // resolveCounterHeap operations.
+    NSPRef<id<MTLFence>> mEncoderSyncFence;
+    NSPRef<id<MTLFence>> mResolveDoneFence;
+    bool mHasPendingEncoderSyncFence = false;
+    bool mHasPendingResolveFence = false;
 
     uint64_t mNextEncoderId = 1;
     uint64_t mCurrentEncoderId = 0;

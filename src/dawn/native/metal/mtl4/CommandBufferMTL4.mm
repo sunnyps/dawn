@@ -45,6 +45,7 @@
 #include "src/dawn/native/metal/ComputePipelineMTL.h"
 #include "src/dawn/native/metal/DeviceMTL.h"
 #include "src/dawn/native/metal/FencedReferencer.h"
+#include "src/dawn/native/metal/MultiDrawEncoder.h"
 #include "src/dawn/native/metal/PipelineLayoutMTL.h"
 #include "src/dawn/native/metal/QuerySetMTL.h"
 #include "src/dawn/native/metal/RenderPipelineMTL.h"
@@ -465,8 +466,11 @@ MaybeError CommandBuffer::RecordCommandsMTL4(CommandRecordingContextMTL4* comman
                 break;
             }
             case Command::WriteTimestamp: {
-                // TODO(metal4): Implement MTL4CounterHeap timestamp queries (Phase 4).
                 WriteTimestampCmd* cmd = mCommands.NextCommand<WriteTimestampCmd>();
+                QuerySet* querySet = ToBackend(cmd->querySet.Get());
+                DAWN_TRY(commandContext->WriteTimestamp(
+                    querySet->GetCounterHeapMTL4(),
+                    NSUInteger(querySet->GetCounterHeapIndexMTL4(cmd->queryIndex))));
                 UpdateQueryAvailability(cmd);
                 break;
             }
@@ -534,7 +538,18 @@ MaybeError CommandBuffer::RecordComputePassMTL4(CommandRecordingContextMTL4* com
     Device* device = ToBackend(GetDevice());
     InlineUploadBufferMTL4* uploadBuffer = device->GetInlineUploadBufferMTL4();
 
+    // Emit beginning-of-pass timestamp at the command buffer level before opening the compute
+    // encoder so empty compute passes still record a valid non-zero timestamp.
+    if (computePassCmd->timestampWrites.beginningOfPassWriteIndex != kQuerySetIndexUndefinedTyped) {
+        QuerySet* querySet = ToBackend(computePassCmd->timestampWrites.querySet.Get());
+        DAWN_TRY(commandContext->WriteTimestamp(
+            querySet->GetCounterHeapMTL4(),
+            NSUInteger(querySet->GetCounterHeapIndexMTL4(
+                computePassCmd->timestampWrites.beginningOfPassWriteIndex))));
+    }
+
     uint64_t currentDispatch = 0;
+    uint64_t dispatchesSinceLastTimestamp = 0;
     ComputePipeline* lastPipeline = nullptr;
     StorageBufferLengthTracker storageBufferLengths{device};
     BindGroupTrackerMTL4 bindGroups(&storageBufferLengths, uploadBuffer);
@@ -550,6 +565,14 @@ MaybeError CommandBuffer::RecordComputePassMTL4(CommandRecordingContextMTL4* com
         switch (type) {
             case Command::EndComputePass: {
                 mCommands.NextCommand<EndComputePassCmd>();
+                if (computePassCmd->timestampWrites.endOfPassWriteIndex !=
+                    kQuerySetIndexUndefinedTyped) {
+                    QuerySet* querySet = ToBackend(computePassCmd->timestampWrites.querySet.Get());
+                    DAWN_TRY(commandContext->WriteTimestamp(
+                        querySet->GetCounterHeapMTL4(),
+                        NSUInteger(querySet->GetCounterHeapIndexMTL4(
+                            computePassCmd->timestampWrites.endOfPassWriteIndex))));
+                }
                 UpdateQueryAvailability(computePassCmd->timestampWrites);
                 return {};
             }
@@ -572,6 +595,7 @@ MaybeError CommandBuffer::RecordComputePassMTL4(CommandRecordingContextMTL4* com
                 [encoder dispatchThreadgroups:MTLSizeMake(dispatch->x, dispatch->y, dispatch->z)
                         threadsPerThreadgroup:lastPipeline->GetLocalWorkGroupSize()];
                 currentDispatch++;
+                dispatchesSinceLastTimestamp++;
                 break;
             }
 
@@ -595,6 +619,7 @@ MaybeError CommandBuffer::RecordComputePassMTL4(CommandRecordingContextMTL4* com
                     dispatchThreadgroupsWithIndirectBuffer:indirectGpuAddr
                                      threadsPerThreadgroup:lastPipeline->GetLocalWorkGroupSize()];
                 currentDispatch++;
+                dispatchesSinceLastTimestamp++;
                 break;
             }
 
@@ -651,8 +676,29 @@ MaybeError CommandBuffer::RecordComputePassMTL4(CommandRecordingContextMTL4* com
             }
 
             case Command::WriteTimestamp: {
-                // TODO(metal4): Implement MTL4CounterHeap timestamp queries (Phase 4).
                 WriteTimestampCmd* cmd = mCommands.NextCommand<WriteTimestampCmd>();
+                QuerySet* querySet = ToBackend(cmd->querySet.Get());
+                const NSUInteger heapIndex =
+                    NSUInteger(querySet->GetCounterHeapIndexMTL4(cmd->queryIndex));
+                if (dispatchesSinceLastTimestamp > 0) {
+                    // Use Precise granularity because Relaxed caps writes per compute encoder, and
+                    // only emit on the compute encoder when at least one dispatch preceded it.
+                    [encoder writeTimestampWithGranularity:MTL4TimestampGranularityPrecise
+                                                  intoHeap:querySet->GetCounterHeapMTL4()
+                                                   atIndex:heapIndex];
+                    dispatchesSinceLastTimestamp = 0;
+                } else {
+                    // Without a preceding dispatch, MTL4ComputeCommandEncoder may drop the write;
+                    // fall back to a command-buffer-level timestamp write and reopen compute.
+                    DAWN_TRY(
+                        commandContext->WriteTimestamp(querySet->GetCounterHeapMTL4(), heapIndex));
+                    DAWN_TRY_ASSIGN(encoder, commandContext->EnsureCompute());
+                    SetDebugName(device, encoder, "Dawn_MTL4ComputePassEncoder",
+                                 computePassCmd->label);
+                    if (lastPipeline != nullptr) {
+                        lastPipeline->EncodeMTL4(encoder);
+                    }
+                }
                 UpdateQueryAvailability(cmd);
                 break;
             }
@@ -705,6 +751,16 @@ MaybeError CommandBuffer::RecordBeginRenderPassMTL4(CommandRecordingContextMTL4*
     }
 
     Device* device = ToBackend(GetDevice());
+
+    // Convert multi-draws into Metal indirect command buffers before starting the render pass.
+    const IndirectDrawMetadata& indirectMeta = GetIndirectDrawMetadata()[*nextRenderPassNumber];
+    const auto& multiDraws = indirectMeta.GetIndirectMultiDraws();
+    std::vector<MultiDrawExecutionData> multiDrawExecutions;
+    if (!multiDraws.empty()) {
+        DAWN_TRY_ASSIGN(multiDrawExecutions,
+                        PrepareMultiDrawsMTL4(device, commandContext, multiDraws));
+    }
+
     DAWN_TRY(LazyClearRenderPassAttachments(
         device, cmd, [&](TextureBase* texture, const SubresourceRange& range) {
             return ToBackend(texture)->EnsureSubresourceContentInitializedMTL4(commandContext,
@@ -725,15 +781,42 @@ MaybeError CommandBuffer::RecordBeginRenderPassMTL4(CommandRecordingContextMTL4*
     // Emit all cross-encoder consumer queue barriers required for this render pass sync scope.
     mtl4::TransitionForSyncScope(renderEncoder, commandContext->GetCurrentEncoderId(),
                                  resourceUsage, /*isComputePass=*/false);
+    if (!multiDrawExecutions.empty()) {
+        // Synchronize against PrepareMultiDrawsMTL4 compute dispatches writing the ICBs.
+        mtl4::PendingBarriers icbBarriers;
+        icbBarriers.queueAfterStages = mtl4::Metal4Stages::Dispatch;
+        icbBarriers.queueBeforeStages = mtl4::Metal4Stages::Vertex;
+        icbBarriers.queueDeviceVisible = true;
+        mtl4::EmitBarriers(renderEncoder, icbBarriers);
+    }
 
     EmptyOcclusionQueries emptyOcclusionQueries;
+    bool didDrawInRenderPass = false;
     DAWN_TRY(
         RecordRenderPassMTL4(commandContext, renderEncoder, cmd,
                              device->IsToggleEnabled(Toggle::MetalFillEmptyOcclusionQueriesWithZero)
                                  ? &emptyOcclusionQueries
                                  : nullptr,
-                             *nextRenderPassNumber));
+                             multiDrawExecutions, *nextRenderPassNumber, &didDrawInRenderPass));
     commandContext->EndRender();
+
+    // If the render pass issued no draws, Metal 4 render encoders may skip stage timestamp writes;
+    // fall back to command-buffer-level writes so empty render passes still produce timestamps.
+    if (!didDrawInRenderPass) {
+        if (cmd->timestampWrites.beginningOfPassWriteIndex != kQuerySetIndexUndefinedTyped) {
+            QuerySet* querySet = ToBackend(cmd->timestampWrites.querySet.Get());
+            DAWN_TRY(commandContext->WriteTimestamp(
+                querySet->GetCounterHeapMTL4(),
+                NSUInteger(querySet->GetCounterHeapIndexMTL4(
+                    cmd->timestampWrites.beginningOfPassWriteIndex))));
+        }
+        if (cmd->timestampWrites.endOfPassWriteIndex != kQuerySetIndexUndefinedTyped) {
+            QuerySet* querySet = ToBackend(cmd->timestampWrites.querySet.Get());
+            DAWN_TRY(commandContext->WriteTimestamp(
+                querySet->GetCounterHeapMTL4(), NSUInteger(querySet->GetCounterHeapIndexMTL4(
+                                                    cmd->timestampWrites.endOfPassWriteIndex))));
+        }
+    }
 
     for (const auto& [querySet, queryIndex] : emptyOcclusionQueries) {
         id<MTL4ComputeCommandEncoder> computeEnc;
@@ -747,11 +830,14 @@ MaybeError CommandBuffer::RecordBeginRenderPassMTL4(CommandRecordingContextMTL4*
     return {};
 }
 
-MaybeError CommandBuffer::RecordRenderPassMTL4(CommandRecordingContextMTL4* commandContext,
-                                               id<MTL4RenderCommandEncoder> encoder,
-                                               BeginRenderPassCmd* renderPassCmd,
-                                               EmptyOcclusionQueries* emptyOcclusionQueries,
-                                               PassIndex renderPassIndex) {
+MaybeError CommandBuffer::RecordRenderPassMTL4(
+    CommandRecordingContextMTL4* commandContext,
+    id<MTL4RenderCommandEncoder> encoder,
+    BeginRenderPassCmd* renderPassCmd,
+    EmptyOcclusionQueries* emptyOcclusionQueries,
+    const std::vector<MultiDrawExecutionData>& multiDrawExecutions,
+    PassIndex renderPassIndex,
+    bool* outDidDraw) {
     Device* device = ToBackend(GetDevice());
     InlineUploadBufferMTL4* uploadBuffer = device->GetInlineUploadBufferMTL4();
     id<MTL4ArgumentTable> vertexArgTable = commandContext->GetVertexArgumentTable();
@@ -767,9 +853,11 @@ MaybeError CommandBuffer::RecordRenderPassMTL4(CommandRecordingContextMTL4* comm
     uint64_t indexFormatSize = 0;
 
     bool didDrawInCurrentOcclusionQuery = false;
+    bool didDrawInRenderPass = false;
 
     const IndirectDrawMetadata& metadata = GetIndirectDrawMetadata()[renderPassIndex];
     IndirectDrawIndex indirectDrawIndex{0u};
+    size_t multiDrawIndex = 0;
 
     StorageBufferLengthTracker storageBufferLengths{device};
     BindGroupTrackerMTL4 bindGroups(&storageBufferLengths, uploadBuffer);
@@ -777,6 +865,16 @@ MaybeError CommandBuffer::RecordRenderPassMTL4(CommandRecordingContextMTL4* comm
     immediates.SetClampFragDepth(0.0, 1.0);
 
     SetDebugName(device, encoder, "Dawn_MTL4RenderPassEncoder", renderPassCmd->label);
+
+    if (renderPassCmd->timestampWrites.beginningOfPassWriteIndex != kQuerySetIndexUndefinedTyped) {
+        QuerySet* querySet = ToBackend(renderPassCmd->timestampWrites.querySet.Get());
+        [encoder writeTimestampWithGranularity:MTL4TimestampGranularityPrecise
+                                    afterStage:MTLRenderStageVertex
+                                      intoHeap:querySet->GetCounterHeapMTL4()
+                                       atIndex:NSUInteger(querySet->GetCounterHeapIndexMTL4(
+                                                   renderPassCmd->timestampWrites
+                                                       .beginningOfPassWriteIndex))];
+    }
 
     auto EncodeRenderBundleCommand = [&](CommandIterator* iter, Command type) -> MaybeError {
         switch (type) {
@@ -802,6 +900,7 @@ MaybeError CommandBuffer::RecordRenderPassMTL4(CommandRecordingContextMTL4* comm
                                    baseInstance:draw->firstInstance];
                     }
                     didDrawInCurrentOcclusionQuery = true;
+                    didDrawInRenderPass = true;
                 }
                 break;
             }
@@ -839,6 +938,7 @@ MaybeError CommandBuffer::RecordRenderPassMTL4(CommandRecordingContextMTL4* comm
                                           baseInstance:draw->firstInstance];
                     }
                     didDrawInCurrentOcclusionQuery = true;
+                    didDrawInRenderPass = true;
                 }
                 break;
             }
@@ -863,6 +963,7 @@ MaybeError CommandBuffer::RecordRenderPassMTL4(CommandRecordingContextMTL4* comm
                 [encoder drawPrimitives:lastPipeline->GetMTLPrimitiveTopology()
                          indirectBuffer:indirectAddress];
                 didDrawInCurrentOcclusionQuery = true;
+                didDrawInRenderPass = true;
                 break;
             }
 
@@ -894,21 +995,38 @@ MaybeError CommandBuffer::RecordRenderPassMTL4(CommandRecordingContextMTL4* comm
                              indexBufferLength:remainingLength
                                 indirectBuffer:indirectAddress];
                 didDrawInCurrentOcclusionQuery = true;
+                didDrawInRenderPass = true;
                 break;
             }
 
             case Command::MultiDrawIndirect: {
                 iter->NextCommand<MultiDrawIndirectCmd>();
-                // TODO(metal4): Port MultiDrawEncoder to MTL4ComputeCommandEncoder (Phase 4).
-                return DAWN_UNRECOVERABLE_ERROR(
-                    "MultiDrawIndirect is not yet implemented on the Metal 4 prototype.");
+
+                DAWN_TRY(bindGroups.ApplyForRender(vertexArgTable, fragmentArgTable));
+                storageBufferLengths.Apply(lastPipeline);
+                DAWN_TRY(immediates.ApplyForRender(vertexArgTable, fragmentArgTable,
+                                                   &storageBufferLengths, uploadBuffer));
+
+                ExecuteMultiDrawMTL4(multiDrawExecutions[multiDrawIndex], encoder);
+                multiDrawIndex++;
+                didDrawInCurrentOcclusionQuery = true;
+                didDrawInRenderPass = true;
+                break;
             }
 
             case Command::MultiDrawIndexedIndirect: {
                 iter->NextCommand<MultiDrawIndexedIndirectCmd>();
-                // TODO(metal4): Port MultiDrawEncoder to MTL4ComputeCommandEncoder (Phase 4).
-                return DAWN_UNRECOVERABLE_ERROR(
-                    "MultiDrawIndexedIndirect is not yet implemented on the Metal 4 prototype.");
+
+                DAWN_TRY(bindGroups.ApplyForRender(vertexArgTable, fragmentArgTable));
+                storageBufferLengths.Apply(lastPipeline);
+                DAWN_TRY(immediates.ApplyForRender(vertexArgTable, fragmentArgTable,
+                                                   &storageBufferLengths, uploadBuffer));
+
+                ExecuteMultiDrawMTL4(multiDrawExecutions[multiDrawIndex], encoder);
+                multiDrawIndex++;
+                didDrawInCurrentOcclusionQuery = true;
+                didDrawInRenderPass = true;
+                break;
             }
 
             case Command::InsertDebugMarker: {
@@ -1029,6 +1147,20 @@ MaybeError CommandBuffer::RecordRenderPassMTL4(CommandRecordingContextMTL4* comm
         switch (type) {
             case Command::EndRenderPass: {
                 mCommands.NextCommand<EndRenderPassCmd>();
+                if (renderPassCmd->timestampWrites.endOfPassWriteIndex !=
+                    kQuerySetIndexUndefinedTyped) {
+                    QuerySet* querySet = ToBackend(renderPassCmd->timestampWrites.querySet.Get());
+                    [encoder
+                        writeTimestampWithGranularity:MTL4TimestampGranularityPrecise
+                                           afterStage:MTLRenderStageFragment
+                                             intoHeap:querySet->GetCounterHeapMTL4()
+                                              atIndex:NSUInteger(querySet->GetCounterHeapIndexMTL4(
+                                                          renderPassCmd->timestampWrites
+                                                              .endOfPassWriteIndex))];
+                }
+                if (outDidDraw != nullptr) {
+                    *outDidDraw = didDrawInRenderPass;
+                }
                 UpdateQueryAvailability(renderPassCmd->timestampWrites);
                 return {};
             }
@@ -1117,8 +1249,13 @@ MaybeError CommandBuffer::RecordRenderPassMTL4(CommandRecordingContextMTL4* comm
             }
 
             case Command::WriteTimestamp: {
-                // TODO(metal4): Implement MTL4CounterHeap timestamp queries (Phase 4).
                 WriteTimestampCmd* cmd = mCommands.NextCommand<WriteTimestampCmd>();
+                QuerySet* querySet = ToBackend(cmd->querySet.Get());
+                [encoder writeTimestampWithGranularity:MTL4TimestampGranularityPrecise
+                                            afterStage:MTLRenderStageFragment
+                                              intoHeap:querySet->GetCounterHeapMTL4()
+                                               atIndex:NSUInteger(querySet->GetCounterHeapIndexMTL4(
+                                                           cmd->queryIndex))];
                 UpdateQueryAvailability(cmd);
                 break;
             }
@@ -1414,9 +1551,23 @@ MaybeError CommandBuffer::RecordResolveQuerySetMTL4(CommandRecordingContextMTL4*
         return {};
     }
 
-    // TODO(metal4): Implement MTL4CounterHeap timestamp resolution (Phase 4).
-    return DAWN_UNRECOVERABLE_ERROR(
-        "Timestamp ResolveQuerySet is not yet implemented on the Metal 4 prototype.");
+    destination->TrackUsage();
+    const NSUInteger firstIndex = NSUInteger(querySet->GetCounterHeapIndexMTL4(cmd->firstQuery));
+    const NSUInteger queryCount = NSUInteger(uint32_t{cmd->queryCount});
+    const uint64_t destGpuAddr = [destination->GetMTLBuffer() gpuAddress] + cmd->destinationOffset;
+    const uint64_t destLength = ToQueryStorageSize(cmd->queryCount);
+
+    DAWN_TRY(commandContext->ResolveCounterHeap(querySet->GetCounterHeapMTL4(),
+                                                NSMakeRange(firstIndex, queryCount),
+                                                MTL4BufferRangeMake(destGpuAddr, destLength)));
+
+    // Record the resolve write in the destination buffer's barrier state so subsequent reads or
+    // writes emit the required synchronization.
+    mtl4::PendingBarriers unusedBarriers;
+    mtl4::TransitionResourceSyncState(&destination->GetSyncStateMTL4(),
+                                      commandContext->ReserveEncoderId(), mtl4::Metal4Stages::None,
+                                      mtl4::Metal4Stages::Blit, &unusedBarriers);
+    return {};
 }
 
 MaybeError CommandBuffer::RecordWriteBufferMTL4(CommandRecordingContextMTL4* commandContext,

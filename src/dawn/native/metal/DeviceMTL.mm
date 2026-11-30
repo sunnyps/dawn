@@ -29,6 +29,7 @@
 
 #include "dawn/platform/DawnPlatform.h"
 #include "src/dawn/common/GPUInfo.h"
+#include "src/dawn/common/WeakRef.h"
 #include "src/dawn/native/Adapter.h"
 #include "src/dawn/native/BackendConnection.h"
 #include "src/dawn/native/ChainUtils.h"
@@ -58,6 +59,7 @@
 #include "src/dawn/native/metal/mtl4/BarrierTrackerMTL4.h"
 #include "src/dawn/native/metal/mtl4/CommandAllocatorPoolMTL4.h"
 #include "src/dawn/native/metal/mtl4/CommandRecordingContextMTL4.h"
+#include "src/dawn/native/metal/mtl4/CounterHeapAllocatorMTL4.h"
 #include "src/dawn/native/metal/mtl4/InlineUploadBufferMTL4.h"
 #include "src/dawn/native/metal/mtl4/ResidencyManagerMTL4.h"
 #include "src/dawn/platform/tracing/TraceEvent.h"
@@ -176,6 +178,49 @@ MaybeError Device::Initialize(const UnpackedPtr<DeviceDescriptor>& descriptor) {
             DAWN_TRY_ASSIGN(mResidencyManagerMTL4, ResidencyManagerMTL4::Create(this));
             mCommandAllocatorPoolMTL4 = AcquireRef(new CommandAllocatorPoolMTL4(this));
             mInlineUploadBufferMTL4 = AcquireRef(new InlineUploadBufferMTL4(this));
+            mCounterHeapAllocatorMTL4 = std::make_unique<CounterHeapAllocatorMTL4>(this);
+
+            NSRef<MTL4CompilerDescriptor> compilerDesc =
+                AcquireNSRef([[MTL4CompilerDescriptor alloc] init]);
+            NSError* compilerError = nil;
+            NSPRef<id<MTL4Compiler>> compiler =
+                AcquireNSPRef([GetMTLDevice() newCompilerWithDescriptor:compilerDesc.Get()
+                                                                  error:&compilerError]);
+            if (compiler == nil || compilerError != nil) {
+                return DAWN_UNRECOVERABLE_ERROR(
+                    "Failed to create MTL4Compiler: %s",
+                    compilerError != nil
+                        ? std::string([compilerError.localizedDescription UTF8String])
+                        : "unknown error");
+            }
+            mMtl4Compiler = compiler.Get();
+
+            if (gpu_info::IsApple(GetPhysicalDevice()->GetVendorId()) &&
+                IsToggleEnabled(Toggle::EnableShaderPrint)) {
+                NSError* logError = nil;
+                NSRef<MTLLogStateDescriptor> logStateDesc =
+                    AcquireNSRef([[MTLLogStateDescriptor alloc] init]);
+                (*logStateDesc).bufferSize = 65536;
+                (*logStateDesc).level = MTLLogLevelInfo;
+                NSPRef<id<MTLLogState>> mtlLogState =
+                    AcquireNSPRef([GetMTLDevice() newLogStateWithDescriptor:logStateDesc.Get()
+                                                                      error:&logError]);
+                if (logError != nil || mtlLogState == nil) {
+                    return DAWN_UNRECOVERABLE_ERROR(
+                        "Error creating MTLLogState: %s",
+                        logError != nil ? std::string([logError.localizedDescription UTF8String])
+                                        : "unknown error");
+                }
+                [*mtlLogState
+                    addLogHandler:[deviceRef = GetWeakRef(static_cast<DeviceBase*>(this))](
+                                      NSString* substring, NSString* category, MTLLogLevel level,
+                                      NSString* message) {
+                        if (auto device = deviceRef.Promote()) {
+                            device->EmitLog([message UTF8String]);
+                        }
+                    }];
+                mMtl4LogState = mtlLogState.Get();
+            }
         }
     }
 #endif
@@ -191,22 +236,38 @@ MaybeError Device::Initialize(const UnpackedPtr<DeviceDescriptor>& descriptor) {
 #endif
 
     if (mIsTimestampQueryEnabled && !IsToggleEnabled(Toggle::DisableTimestampQueryConversion)) {
-        // Make a best guess of timestamp period based on device vendor info, and converge it to
-        // an accurate value by the following calculations.
-        mTimestampPeriod = gpu_info::IsIntel(GetPhysicalDevice()->GetVendorId()) ? 83.333f : 1.0f;
+        bool hasExactTimestampPeriod = false;
+#if DAWN_METAL4_ENABLED
+        if (UseMetal4()) {
+            if (@available(macOS 26.0, iOS 26.0, tvOS 26.0, visionOS 26.0, *)) {
+                uint64_t timestampFrequency = [*mMtlDevice queryTimestampFrequency];
+                if (timestampFrequency > 0) {
+                    mTimestampPeriod =
+                        static_cast<float>(1e9 / static_cast<double>(timestampFrequency));
+                    hasExactTimestampPeriod = true;
+                }
+            }
+        }
+#endif
+        if (!hasExactTimestampPeriod) {
+            // Make a best guess of timestamp period based on device vendor info, and converge it to
+            // an accurate value by the following calculations.
+            mTimestampPeriod =
+                gpu_info::IsIntel(GetPhysicalDevice()->GetVendorId()) ? 83.333f : 1.0f;
 
-        if (!IsToggleEnabled(Toggle::MetalDisableTimestampPeriodEstimation)) {
-            // Initialize kalman filter parameters
-            mKalmanInfo = std::make_unique<KalmanInfo>();
-            mKalmanInfo->filterValue = 0.0f;
-            mKalmanInfo->kalmanGain = 0.5f;
-            mKalmanInfo->R =
-                0.0001f;  // The smaller this value is, the smaller the error of measured
-                          // value is, the more we can trust the measured value.
-            mKalmanInfo->P = 1.0f;
+            if (!IsToggleEnabled(Toggle::MetalDisableTimestampPeriodEstimation)) {
+                // Initialize kalman filter parameters
+                mKalmanInfo = std::make_unique<KalmanInfo>();
+                mKalmanInfo->filterValue = 0.0f;
+                mKalmanInfo->kalmanGain = 0.5f;
+                mKalmanInfo->R =
+                    0.0001f;  // The smaller this value is, the smaller the error of measured
+                              // value is, the more we can trust the measured value.
+                mKalmanInfo->P = 1.0f;
 
-            // Sample CPU timestamp and GPU timestamp for first time at device creation
-            [*mMtlDevice sampleTimestamps:&mCpuTimestamp gpuTimestamp:&mGpuTimestamp];
+                // Sample CPU timestamp and GPU timestamp for first time at device creation
+                [*mMtlDevice sampleTimestamps:&mCpuTimestamp gpuTimestamp:&mGpuTimestamp];
+            }
         }
     }
 
@@ -332,7 +393,8 @@ MaybeError Device::TickImpl() {
 
     // Just run timestamp period estimation when timestamp feature is enabled and timestamp
     // conversion is not disabled and the estimation is not disabled.
-    if (mIsTimestampQueryEnabled && !IsToggleEnabled(Toggle::DisableTimestampQueryConversion) &&
+    if (mKalmanInfo != nullptr && mIsTimestampQueryEnabled &&
+        !IsToggleEnabled(Toggle::DisableTimestampQueryConversion) &&
         !IsToggleEnabled(Toggle::MetalDisableTimestampPeriodEstimation)) {
         UpdateTimestampPeriod(GetMTLDevice(), mKalmanInfo.get(), &mCpuTimestamp, &mGpuTimestamp,
                               &mTimestampPeriod);
@@ -368,6 +430,18 @@ CommandAllocatorPoolMTL4* Device::GetCommandAllocatorPoolMTL4() const {
 
 InlineUploadBufferMTL4* Device::GetInlineUploadBufferMTL4() const {
     return mInlineUploadBufferMTL4.Get();
+}
+
+CounterHeapAllocatorMTL4* Device::GetCounterHeapAllocatorMTL4() const {
+    return mCounterHeapAllocatorMTL4.get();
+}
+
+id<MTL4Compiler> Device::GetMTL4Compiler() const {
+    return mMtl4Compiler.Get();
+}
+
+id<MTLLogState> Device::GetMTLLogStateMTL4() const {
+    return mMtl4LogState.Get();
 }
 #endif
 
@@ -496,6 +570,9 @@ void Device::DestroyImpl(DestroyReason reason) {
         mInlineUploadBufferMTL4->Destroy();
         mInlineUploadBufferMTL4 = nullptr;
     }
+    mCounterHeapAllocatorMTL4 = nullptr;
+    mMtl4LogState = nullptr;
+    mMtl4Compiler = nullptr;
     mCommandAllocatorPoolMTL4 = nullptr;
     mResidencyManagerMTL4 = nullptr;
 #endif

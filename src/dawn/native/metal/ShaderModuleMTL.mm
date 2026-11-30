@@ -542,35 +542,44 @@ MaybeUnknownError ShaderModule::CreateFunction(SingleShaderStage stage,
                                        "ShaderModuleMTL: Unable to create library object: %s from "
                                        "produced MSL shader below:\n\n%s",
                                        [error.localizedDescription UTF8String],
-                                       mslCompilation->msl);
+                                       mslCompilation -> msl);
     }
     DAWN_ASSERT(library != nil);
     timer.RecordMicroseconds("Metal.newLibraryWithSource.CacheMiss");
 
-    NSRef<NSString> name = AcquireNSRef(
-        [[NSString alloc] initWithUTF8String:mslCompilation->remappedEntryPointName.c_str()]);
-
-    {
-        TRACE_EVENT(DAWN_TRACE_CATEGORY(), "MTLLibrary::newFunctionWithName");
-        out->function = AcquireNSPRef([*library newFunctionWithName:name.Get()]);
-        // TODO(372181030): Remove this unnecessary check when we understand why the MTLFunction
-        // might be nil here.
-        if (out->function == nil) {
-            std::string availableFunctions;
-            for (NSString* fn : [*library functionNames]) {
-                availableFunctions += "\n - \"";
-                availableFunctions += [fn UTF8String];
-            }
-            return DAWN_PIPELINE_UNCATEGORIZED_ERROR(
-                "ShaderModuleMTL: failed to get the MTLFunction \'%s\' from produced MSL "
-                "shader below:\n\n%s\n\nAvailable functions are:%s",
-                mslCompilation->remappedEntryPointName, mslCompilation->msl, availableFunctions);
-        }
-    }
+    out->library = library;
+    out->entryPointName = mslCompilation->remappedEntryPointName;
 
     std::ostringstream labelStream;
     labelStream << GetLabel() << "::" << entryPointName;
-    SetDebugName(GetDevice(), out->function.Get(), "Dawn_ShaderModule", labelStream.str());
+
+    if (ToBackend(GetDevice())->UseMetal4()) {
+        SetDebugName(GetDevice(), out->library.Get(), "Dawn_ShaderModule", labelStream.str());
+    } else {
+        NSRef<NSString> name = AcquireNSRef(
+            [[NSString alloc] initWithUTF8String:mslCompilation->remappedEntryPointName.c_str()]);
+
+        {
+            TRACE_EVENT(DAWN_TRACE_CATEGORY(), "MTLLibrary::newFunctionWithName");
+            out->function = AcquireNSPRef([*library newFunctionWithName:name.Get()]);
+            // TODO(372181030): Remove this unnecessary check when we understand why the MTLFunction
+            // might be nil here.
+            if (out->function == nil) {
+                std::string availableFunctions;
+                for (NSString* fn : [*library functionNames]) {
+                    availableFunctions += "\n - \"";
+                    availableFunctions += [fn UTF8String];
+                }
+                return DAWN_PIPELINE_UNCATEGORIZED_ERROR(
+                    "ShaderModuleMTL: failed to get the MTLFunction \'%s\' from produced MSL "
+                    "shader below:\n\n%s\n\nAvailable functions are:%s",
+                    mslCompilation->remappedEntryPointName, mslCompilation->msl,
+                    availableFunctions);
+            }
+        }
+
+        SetDebugName(GetDevice(), out->function.Get(), "Dawn_ShaderModule", labelStream.str());
+    }
     GetDevice()->GetBlobCache()->EnsureStored(mslCompilation);
 
     // For emitting MSL in error message if render pipeline creation fails.

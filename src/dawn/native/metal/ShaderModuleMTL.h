@@ -58,6 +58,8 @@ class ShaderModule final : public ShaderModuleBase {
     struct MetalFunctionData {
         std::string msl;
         NSPRef<id<MTLFunction>> function;
+        NSPRef<id<MTLLibrary>> library;
+        std::string entryPointName;
         std::vector<uint32_t> workgroupAllocations;
         MTLSize localWorkgroupSize{};
     };

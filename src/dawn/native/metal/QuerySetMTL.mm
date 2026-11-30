@@ -29,6 +29,7 @@
 
 #include "src/dawn/common/Math.h"
 #include "src/dawn/native/metal/DeviceMTL.h"
+#include "src/dawn/native/metal/FencedReferencer.h"
 #include "src/dawn/native/metal/UtilsMetal.h"
 #include "src/dawn/native/metal/mtl4/ResidencyManagerMTL4.h"
 #include "src/utils/platform.h"
@@ -166,8 +167,8 @@ MaybeError QuerySet::Initialize() {
             if (device->UseMetal4()) {
                 options |= MTLResourceHazardTrackingModeUntracked;
             }
-            mVisibilityBuffer = AcquireNSPRef(
-                [device->GetMTLDevice() newBufferWithLength:bufferSize options:options]);
+            mVisibilityBuffer = AcquireNSPRef([device->GetMTLDevice() newBufferWithLength:bufferSize
+                                                                                  options:options]);
             SetDebugName(GetDevice(), mVisibilityBuffer.Get(), "Dawn_QuerySet_VisibilityBuffer",
                          GetLabel());
 
@@ -186,6 +187,27 @@ MaybeError QuerySet::Initialize() {
             break;
         }
         case wgpu::QueryType::Timestamp: {
+#if DAWN_METAL4_ENABLED
+            if (device->UseMetal4()) {
+                if (@available(macOS 26.0, iOS 26.0, tvOS 26.0, visionOS 26.0, *)) {
+                    if (GetLabel().empty()) {
+                        auto* allocator = device->GetCounterHeapAllocatorMTL4();
+                        DAWN_TRY_ASSIGN(
+                            mCounterHeapAllocationMTL4,
+                            allocator->Allocate(static_cast<uint32_t>(GetQueryCount())));
+                    } else {
+                        NSRef<NSString> label = MakeDebugName(
+                            GetDevice(), "Dawn_QuerySet_MTL4TimestampCounterHeap", GetLabel());
+                        NSPRef<id<MTL4CounterHeap>> heap;
+                        DAWN_TRY_ASSIGN(heap, CreateTimestampCounterHeapMTL4(device, label.Get(),
+                                                                             GetQueryCount()));
+                        mOwnedCounterHeapMTL4 = heap.Get();
+                        mCounterHeapAllocationMTL4 = {mOwnedCounterHeapMTL4.Get(), 0};
+                    }
+                    break;
+                }
+            }
+#endif
             if (GetLabel().empty()) {
                 auto* allocator = device->GetCounterSampleBufferAllocator();
                 DAWN_TRY_ASSIGN(mCounterSampleBufferAllocation,
@@ -220,6 +242,17 @@ uint32_t QuerySet::GetSampleIndex(QueryIndex queryIndex) const {
     DAWN_ASSERT(GetQueryType() == wgpu::QueryType::Timestamp);
     return static_cast<uint32_t>(queryIndex) + mCounterSampleBufferAllocation.baseIndex;
 }
+
+#if DAWN_METAL4_ENABLED
+id<MTL4CounterHeap> QuerySet::GetCounterHeapMTL4() const {
+    return mCounterHeapAllocationMTL4.GetHeap();
+}
+
+uint32_t QuerySet::GetCounterHeapIndexMTL4(QueryIndex queryIndex) const {
+    DAWN_ASSERT(GetQueryType() == wgpu::QueryType::Timestamp);
+    return static_cast<uint32_t>(queryIndex) + mCounterHeapAllocationMTL4.baseIndex;
+}
+#endif
 
 QuerySet::~QuerySet() = default;
 
@@ -256,6 +289,22 @@ void QuerySet::DestroyImpl(DestroyReason reason) {
         }
         mCounterSampleBufferAllocation = {};
     }
+
+#if DAWN_METAL4_ENABLED
+    if (mCounterHeapAllocationMTL4.heap != nil) {
+        Device* device = ToBackend(GetDevice());
+        if (mOwnedCounterHeapMTL4 == nil) {
+            if (auto* allocator = device->GetCounterHeapAllocatorMTL4()) {
+                allocator->Deallocate(mCounterHeapAllocationMTL4,
+                                      static_cast<uint32_t>(GetQueryCount()));
+            }
+        } else {
+            device->GetFencedReferencer().RefUntilUnused(mOwnedCounterHeapMTL4.Get());
+            mOwnedCounterHeapMTL4 = nullptr;
+        }
+        mCounterHeapAllocationMTL4 = {};
+    }
+#endif
 }
 
 }  // namespace dawn::native::metal

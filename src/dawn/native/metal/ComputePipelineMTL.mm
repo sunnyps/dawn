@@ -71,18 +71,44 @@ ResultOrUnknownError<Extent3D> ComputePipeline::InitializeImpl() {
     NSError* error = nullptr;
     NSRef<NSString> label = MakeDebugName(GetDevice(), "Dawn_ComputePipeline", GetLabel());
 
-    NSRef<MTLComputePipelineDescriptor> descriptorRef =
-        AcquireNSRef([MTLComputePipelineDescriptor new]);
-    MTLComputePipelineDescriptor* descriptor = descriptorRef.Get();
-    descriptor.computeFunction = computeData.function.Get();
-    descriptor.label = label.Get();
-
     platform::metrics::DawnHistogramTimer timer(GetDevice()->GetPlatform());
-    mMtlComputePipelineState.Acquire([mtlDevice
-        newComputePipelineStateWithDescriptor:descriptor
-                                      options:MTLPipelineOptionNone
-                                   reflection:nil
-                                        error:&error]);
+#if DAWN_METAL4_ENABLED
+    if (ToBackend(GetDevice())->UseMetal4()) {
+        if (@available(macOS 26.0, iOS 26.0, tvOS 26.0, visionOS 26.0, *)) {
+            NSRef<NSString> funcName = AcquireNSRef(
+                [[NSString alloc] initWithUTF8String:computeData.entryPointName.c_str()]);
+            NSRef<MTL4LibraryFunctionDescriptor> funcDesc =
+                AcquireNSRef([[MTL4LibraryFunctionDescriptor alloc] init]);
+            (*funcDesc).library = computeData.library.Get();
+            (*funcDesc).name = funcName.Get();
+
+            NSRef<MTL4ComputePipelineDescriptor> descriptorMTL4Ref =
+                AcquireNSRef([[MTL4ComputePipelineDescriptor alloc] init]);
+            MTL4ComputePipelineDescriptor* descriptorMTL4 = descriptorMTL4Ref.Get();
+            descriptorMTL4.computeFunctionDescriptor = funcDesc.Get();
+            descriptorMTL4.label = label.Get();
+
+            id<MTL4Compiler> compiler = ToBackend(GetDevice())->GetMTL4Compiler();
+            mMtlComputePipelineState.Acquire([compiler
+                newComputePipelineStateWithDescriptor:descriptorMTL4
+                                  compilerTaskOptions:nil
+                                                error:&error]);
+        }
+    }
+#endif
+    if (mMtlComputePipelineState == nil && error == nullptr) {
+        NSRef<MTLComputePipelineDescriptor> descriptorRef =
+            AcquireNSRef([MTLComputePipelineDescriptor new]);
+        MTLComputePipelineDescriptor* descriptor = descriptorRef.Get();
+        descriptor.computeFunction = computeData.function.Get();
+        descriptor.label = label.Get();
+
+        mMtlComputePipelineState.Acquire([mtlDevice
+            newComputePipelineStateWithDescriptor:descriptor
+                                          options:MTLPipelineOptionNone
+                                       reflection:nil
+                                            error:&error]);
+    }
     if (error != nullptr) {
         return DAWN_PIPELINE_UNCATEGORIZED_ERROR(
             "Error creating pipeline state %s",

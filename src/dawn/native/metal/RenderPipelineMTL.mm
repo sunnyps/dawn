@@ -281,6 +281,27 @@ void ComputeBlendDesc(MTLRenderPipelineColorAttachmentDescriptor* attachment,
     attachment.writeMask = MetalColorWriteMask(state->writeMask, isDeclaredInFragmentShader);
 }
 
+#if DAWN_METAL4_ENABLED
+DAWN_METAL4_API_AVAILABLE void ComputeBlendDescMTL4(
+    MTL4RenderPipelineColorAttachmentDescriptor* attachment,
+    const ColorTargetState* state,
+    bool isDeclaredInFragmentShader) {
+    attachment.blendingState =
+        state->blend != nullptr ? MTL4BlendStateEnabled : MTL4BlendStateDisabled;
+    if (state->blend != nullptr) {
+        attachment.sourceRGBBlendFactor = MetalBlendFactor(state->blend->color.srcFactor, false);
+        attachment.destinationRGBBlendFactor =
+            MetalBlendFactor(state->blend->color.dstFactor, false);
+        attachment.rgbBlendOperation = MetalBlendOperation(state->blend->color.operation);
+        attachment.sourceAlphaBlendFactor = MetalBlendFactor(state->blend->alpha.srcFactor, true);
+        attachment.destinationAlphaBlendFactor =
+            MetalBlendFactor(state->blend->alpha.dstFactor, true);
+        attachment.alphaBlendOperation = MetalBlendOperation(state->blend->alpha.operation);
+    }
+    attachment.writeMask = MetalColorWriteMask(state->writeMask, isDeclaredInFragmentShader);
+}
+#endif
+
 MTLStencilOperation MetalStencilOperation(wgpu::StencilOperation stencilOperation) {
     switch (stencilOperation) {
         case wgpu::StencilOperation::Keep:
@@ -363,16 +384,7 @@ MaybeUnknownError RenderPipeline::InitializeImpl() {
 
     auto mtlDevice = ToBackend(GetDevice())->GetMTLDevice();
 
-    NSRef<MTLRenderPipelineDescriptor> descriptorMTLRef =
-        AcquireNSRef([MTLRenderPipelineDescriptor new]);
-    MTLRenderPipelineDescriptor* descriptorMTL = descriptorMTLRef.Get();
-
     NSRef<NSString> label = MakeDebugName(GetDevice(), "Dawn_RenderPipeline", GetLabel());
-    descriptorMTL.label = label.Get();
-
-    // Only put this flag on if the feature is enabled because it may have a performance cost.
-    descriptorMTL.supportIndirectCommandBuffers =
-        GetDevice()->HasFeature(Feature::MultiDrawIndirect);
 
     NSRef<MTLVertexDescriptor> vertexDesc;
     if (GetDevice()->IsToggleEnabled(Toggle::MetalEnableVertexPulling)) {
@@ -380,7 +392,6 @@ MaybeUnknownError RenderPipeline::InitializeImpl() {
     } else {
         vertexDesc = MakeVertexDesc();
     }
-    descriptorMTL.vertexDescriptor = vertexDesc.Get();
 
     if (UsesFragDepth() && !HasUnclippedDepth()) {
         mImmediateMask |= GetImmediateBlockBits(offsetof(RenderImmediates, clampFragDepth),
@@ -399,8 +410,6 @@ MaybeUnknownError RenderPipeline::InitializeImpl() {
                              GetImmediateMask(), &vertexData, 0xFFFFFFFF, this),
         " getting vertex MTLFunction for %s", this);
 
-    descriptorMTL.vertexFunction = vertexData.function.Get();
-
     ShaderModule::MetalFunctionData fragmentData;
     if (GetStageMask() & wgpu::ShaderStage::Fragment) {
         const ProgrammableStage& fragmentStage = allStages[wgpu::ShaderStage::Fragment];
@@ -409,69 +418,169 @@ MaybeUnknownError RenderPipeline::InitializeImpl() {
                 ->CreateFunction(SingleShaderStage::Fragment, fragmentStage, ToBackend(GetLayout()),
                                  GetImmediateMask(), &fragmentData, GetSampleMask(), this),
             " getting fragment MTLFunction for %s", this);
-
-        descriptorMTL.fragmentFunction = fragmentData.function.Get();
-
-        const auto& fragmentOutputMask = fragmentStage.metadata->fragmentOutputMask;
-        for (auto i : GetColorAttachmentsMask()) {
-            descriptorMTL.colorAttachments[static_cast<uint8_t>(i)].pixelFormat =
-                MetalPixelFormat(GetDevice(), GetColorAttachmentFormat(i));
-            const ColorTargetState* descriptor = GetColorTargetState(i);
-            ComputeBlendDesc(descriptorMTL.colorAttachments[static_cast<uint8_t>(i)], descriptor,
-                             fragmentOutputMask[i]);
-        }
-
-        if (GetAttachmentState()->HasPixelLocalStorage()) {
-            const std::vector<wgpu::TextureFormat>& storageAttachmentSlots =
-                GetAttachmentState()->GetStorageAttachmentSlots();
-            std::vector<ColorAttachmentIndex> storageAttachmentPacking =
-                GetAttachmentState()->ComputeStorageAttachmentPackingInColorAttachments();
-
-            for (size_t i = 0; i < storageAttachmentSlots.size(); i++) {
-                uint8_t index = static_cast<uint8_t>(storageAttachmentPacking[i]);
-
-                if (storageAttachmentSlots[i] == wgpu::TextureFormat::Undefined) {
-                    descriptorMTL.colorAttachments[index].pixelFormat =
-                        MetalPixelFormat(GetDevice(), kImplicitPLSSlotFormat);
-                } else {
-                    descriptorMTL.colorAttachments[index].pixelFormat =
-                        MetalPixelFormat(GetDevice(), storageAttachmentSlots[i]);
-                }
-            }
-        }
     }
-
-    if (HasDepthStencilAttachment()) {
-        wgpu::TextureFormat depthStencilFormat = GetDepthStencilFormat();
-        MTLPixelFormat metalFormat = MetalPixelFormat(GetDevice(), depthStencilFormat);
-
-        if (GetDevice()->IsToggleEnabled(
-                Toggle::MetalUseBothDepthAndStencilAttachmentsForCombinedDepthStencilFormats)) {
-            if (GetDepthStencilAspects(metalFormat) & Aspect::Depth) {
-                descriptorMTL.depthAttachmentPixelFormat = metalFormat;
-            }
-            if (GetDepthStencilAspects(metalFormat) & Aspect::Stencil) {
-                descriptorMTL.stencilAttachmentPixelFormat = metalFormat;
-            }
-        } else {
-            const Format& internalFormat = GetDevice()->GetValidInternalFormat(depthStencilFormat);
-            if (internalFormat.HasDepth()) {
-                descriptorMTL.depthAttachmentPixelFormat = metalFormat;
-            }
-            if (internalFormat.HasStencil()) {
-                descriptorMTL.stencilAttachmentPixelFormat = metalFormat;
-            }
-        }
-    }
-
-    descriptorMTL.inputPrimitiveTopology = MTLInputPrimitiveTopology(GetPrimitiveTopology());
-    descriptorMTL.rasterSampleCount = GetSampleCount();
-    descriptorMTL.alphaToCoverageEnabled = IsAlphaToCoverageEnabled();
 
     platform::metrics::DawnHistogramTimer timer(GetDevice()->GetPlatform());
     NSError* error = nullptr;
-    mMtlRenderPipelineState =
-        AcquireNSPRef([mtlDevice newRenderPipelineStateWithDescriptor:descriptorMTL error:&error]);
+
+#if DAWN_METAL4_ENABLED
+    if (ToBackend(GetDevice())->UseMetal4()) {
+        if (@available(macOS 26.0, iOS 26.0, tvOS 26.0, visionOS 26.0, *)) {
+            NSRef<MTL4RenderPipelineDescriptor> descriptorMTL4Ref =
+                AcquireNSRef([[MTL4RenderPipelineDescriptor alloc] init]);
+            MTL4RenderPipelineDescriptor* descriptorMTL4 = descriptorMTL4Ref.Get();
+            descriptorMTL4.label = label.Get();
+            descriptorMTL4.supportIndirectCommandBuffers =
+                GetDevice()->HasFeature(Feature::MultiDrawIndirect)
+                    ? MTL4IndirectCommandBufferSupportStateEnabled
+                    : MTL4IndirectCommandBufferSupportStateDisabled;
+            descriptorMTL4.vertexDescriptor = vertexDesc.Get();
+
+            NSRef<NSString> vertexName = AcquireNSRef(
+                [[NSString alloc] initWithUTF8String:vertexData.entryPointName.c_str()]);
+            NSRef<MTL4LibraryFunctionDescriptor> vertexFuncDesc =
+                AcquireNSRef([[MTL4LibraryFunctionDescriptor alloc] init]);
+            (*vertexFuncDesc).library = vertexData.library.Get();
+            (*vertexFuncDesc).name = vertexName.Get();
+            descriptorMTL4.vertexFunctionDescriptor = vertexFuncDesc.Get();
+
+            if (GetStageMask() & wgpu::ShaderStage::Fragment) {
+                const ProgrammableStage& fragmentStage = allStages[wgpu::ShaderStage::Fragment];
+
+                NSRef<NSString> fragmentName = AcquireNSRef(
+                    [[NSString alloc] initWithUTF8String:fragmentData.entryPointName.c_str()]);
+                NSRef<MTL4LibraryFunctionDescriptor> fragmentFuncDesc =
+                    AcquireNSRef([[MTL4LibraryFunctionDescriptor alloc] init]);
+                (*fragmentFuncDesc).library = fragmentData.library.Get();
+                (*fragmentFuncDesc).name = fragmentName.Get();
+                descriptorMTL4.fragmentFunctionDescriptor = fragmentFuncDesc.Get();
+
+                const auto& fragmentOutputMask = fragmentStage.metadata->fragmentOutputMask;
+                for (auto i : GetColorAttachmentsMask()) {
+                    descriptorMTL4.colorAttachments[static_cast<uint8_t>(i)].pixelFormat =
+                        MetalPixelFormat(GetDevice(), GetColorAttachmentFormat(i));
+                    const ColorTargetState* descriptor = GetColorTargetState(i);
+                    ComputeBlendDescMTL4(descriptorMTL4.colorAttachments[static_cast<uint8_t>(i)],
+                                         descriptor, fragmentOutputMask[i]);
+                }
+
+                if (GetAttachmentState()->HasPixelLocalStorage()) {
+                    const std::vector<wgpu::TextureFormat>& storageAttachmentSlots =
+                        GetAttachmentState()->GetStorageAttachmentSlots();
+                    std::vector<ColorAttachmentIndex> storageAttachmentPacking =
+                        GetAttachmentState()->ComputeStorageAttachmentPackingInColorAttachments();
+
+                    for (size_t i = 0; i < storageAttachmentSlots.size(); i++) {
+                        uint8_t index = static_cast<uint8_t>(storageAttachmentPacking[i]);
+
+                        if (storageAttachmentSlots[i] == wgpu::TextureFormat::Undefined) {
+                            descriptorMTL4.colorAttachments[index].pixelFormat =
+                                MetalPixelFormat(GetDevice(), kImplicitPLSSlotFormat);
+                        } else {
+                            descriptorMTL4.colorAttachments[index].pixelFormat =
+                                MetalPixelFormat(GetDevice(), storageAttachmentSlots[i]);
+                        }
+                    }
+                }
+            }
+
+            // Metal 4 render pipeline descriptors do not specify depth/stencil attachment pixel
+            // formats; formats are inferred dynamically from the MTL4RenderPassDescriptor.
+            descriptorMTL4.inputPrimitiveTopology =
+                MTLInputPrimitiveTopology(GetPrimitiveTopology());
+            descriptorMTL4.rasterSampleCount = GetSampleCount();
+            descriptorMTL4.alphaToCoverageState = IsAlphaToCoverageEnabled()
+                                                      ? MTL4AlphaToCoverageStateEnabled
+                                                      : MTL4AlphaToCoverageStateDisabled;
+
+            id<MTL4Compiler> compiler = ToBackend(GetDevice())->GetMTL4Compiler();
+            mMtlRenderPipelineState =
+                AcquireNSPRef([compiler newRenderPipelineStateWithDescriptor:descriptorMTL4
+                                                         compilerTaskOptions:nil
+                                                                       error:&error]);
+        }
+    }
+#endif
+
+    if (mMtlRenderPipelineState == nil && error == nullptr) {
+        NSRef<MTLRenderPipelineDescriptor> descriptorMTLRef =
+            AcquireNSRef([MTLRenderPipelineDescriptor new]);
+        MTLRenderPipelineDescriptor* descriptorMTL = descriptorMTLRef.Get();
+
+        descriptorMTL.label = label.Get();
+
+        // Only put this flag on if the feature is enabled because it may have a performance cost.
+        descriptorMTL.supportIndirectCommandBuffers =
+            GetDevice()->HasFeature(Feature::MultiDrawIndirect);
+        descriptorMTL.vertexDescriptor = vertexDesc.Get();
+        descriptorMTL.vertexFunction = vertexData.function.Get();
+
+        if (GetStageMask() & wgpu::ShaderStage::Fragment) {
+            const ProgrammableStage& fragmentStage = allStages[wgpu::ShaderStage::Fragment];
+            descriptorMTL.fragmentFunction = fragmentData.function.Get();
+
+            const auto& fragmentOutputMask = fragmentStage.metadata->fragmentOutputMask;
+            for (auto i : GetColorAttachmentsMask()) {
+                descriptorMTL.colorAttachments[static_cast<uint8_t>(i)].pixelFormat =
+                    MetalPixelFormat(GetDevice(), GetColorAttachmentFormat(i));
+                const ColorTargetState* descriptor = GetColorTargetState(i);
+                ComputeBlendDesc(descriptorMTL.colorAttachments[static_cast<uint8_t>(i)],
+                                 descriptor, fragmentOutputMask[i]);
+            }
+
+            if (GetAttachmentState()->HasPixelLocalStorage()) {
+                const std::vector<wgpu::TextureFormat>& storageAttachmentSlots =
+                    GetAttachmentState()->GetStorageAttachmentSlots();
+                std::vector<ColorAttachmentIndex> storageAttachmentPacking =
+                    GetAttachmentState()->ComputeStorageAttachmentPackingInColorAttachments();
+
+                for (size_t i = 0; i < storageAttachmentSlots.size(); i++) {
+                    uint8_t index = static_cast<uint8_t>(storageAttachmentPacking[i]);
+
+                    if (storageAttachmentSlots[i] == wgpu::TextureFormat::Undefined) {
+                        descriptorMTL.colorAttachments[index].pixelFormat =
+                            MetalPixelFormat(GetDevice(), kImplicitPLSSlotFormat);
+                    } else {
+                        descriptorMTL.colorAttachments[index].pixelFormat =
+                            MetalPixelFormat(GetDevice(), storageAttachmentSlots[i]);
+                    }
+                }
+            }
+        }
+
+        if (HasDepthStencilAttachment()) {
+            wgpu::TextureFormat depthStencilFormat = GetDepthStencilFormat();
+            MTLPixelFormat metalFormat = MetalPixelFormat(GetDevice(), depthStencilFormat);
+
+            if (GetDevice()->IsToggleEnabled(
+                    Toggle::MetalUseBothDepthAndStencilAttachmentsForCombinedDepthStencilFormats)) {
+                if (GetDepthStencilAspects(metalFormat) & Aspect::Depth) {
+                    descriptorMTL.depthAttachmentPixelFormat = metalFormat;
+                }
+                if (GetDepthStencilAspects(metalFormat) & Aspect::Stencil) {
+                    descriptorMTL.stencilAttachmentPixelFormat = metalFormat;
+                }
+            } else {
+                const Format& internalFormat =
+                    GetDevice()->GetValidInternalFormat(depthStencilFormat);
+                if (internalFormat.HasDepth()) {
+                    descriptorMTL.depthAttachmentPixelFormat = metalFormat;
+                }
+                if (internalFormat.HasStencil()) {
+                    descriptorMTL.stencilAttachmentPixelFormat = metalFormat;
+                }
+            }
+        }
+
+        descriptorMTL.inputPrimitiveTopology = MTLInputPrimitiveTopology(GetPrimitiveTopology());
+        descriptorMTL.rasterSampleCount = GetSampleCount();
+        descriptorMTL.alphaToCoverageEnabled = IsAlphaToCoverageEnabled();
+
+        mMtlRenderPipelineState =
+            AcquireNSPRef([mtlDevice newRenderPipelineStateWithDescriptor:descriptorMTL
+                                                                    error:&error]);
+    }
+
     if (error != nullptr) {
         std::string errorMessage = absl::StrFormat(
             "RenderPipelineMTL: error creating pipeline state: %s from vertex MSL:\n\n%s",

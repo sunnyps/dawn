@@ -58,6 +58,17 @@ class InlineUploadBufferMTL4 final : public ExecutionQueueBase::SerialProcessor 
     explicit InlineUploadBufferMTL4(Device* device);
     ~InlineUploadBufferMTL4() override;
 
+    struct Allocation {
+        id<MTLBuffer> buffer = nil;
+        size_t offset = 0;
+        void* mappedPtr = nullptr;
+        uint64_t gpuAddress = 0;
+    };
+
+    // Sub-allocates `size` bytes aligned to `alignment` (power of 2) from a shared resident slab.
+    // Valid until `FinishSubmission` + GPU completion of that serial.
+    ResultOrError<Allocation> AllocateRegion(size_t size, size_t alignment = 16);
+
     // Copies `data` into a shared resident buffer slab aligned to `alignment` (power of 2) and
     // returns its MTLGPUAddress. Valid until `FinishSubmission` + GPU completion of that serial.
     ResultOrError<uint64_t> Allocate(Span<const std::byte> data, size_t alignment = 16);

@@ -164,7 +164,9 @@ class CommandBuffer final : public CommandBufferBase {
                          id<MTL4RenderCommandEncoder> encoder,
                          BeginRenderPassCmd* renderPassCmd,
                          EmptyOcclusionQueries* emptyOcclusionQueries,
-                         PassIndex renderPassIndex);
+                         const std::vector<MultiDrawExecutionData>& multiDrawExecutions,
+                         PassIndex renderPassIndex,
+                         bool* outDidDraw);
 
     DAWN_METAL4_API_AVAILABLE MaybeError
     RecordCopyBufferToBufferMTL4(CommandRecordingContextMTL4* commandContext,
@@ -181,8 +183,7 @@ class CommandBuffer final : public CommandBufferBase {
     DAWN_METAL4_API_AVAILABLE MaybeError
     RecordClearBufferMTL4(CommandRecordingContextMTL4* commandContext, ClearBufferCmd* cmd);
     DAWN_METAL4_API_AVAILABLE MaybeError
-    RecordResolveQuerySetMTL4(CommandRecordingContextMTL4* commandContext,
-                              ResolveQuerySetCmd* cmd);
+    RecordResolveQuerySetMTL4(CommandRecordingContextMTL4* commandContext, ResolveQuerySetCmd* cmd);
     DAWN_METAL4_API_AVAILABLE MaybeError
     RecordWriteBufferMTL4(CommandRecordingContextMTL4* commandContext, WriteBufferCmd* cmd);
 #endif
