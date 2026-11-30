@@ -38,6 +38,7 @@
 #include "src/dawn/native/metal/BufferMTL.h"
 #include "src/dawn/native/metal/DeviceMTL.h"
 #include "src/dawn/native/metal/UtilsMetal.h"
+#include "src/dawn/native/metal/mtl4/Metal4Availability.h"
 #include "src/utils/compiler.h"
 #include "src/utils/log.h"
 #include "src/utils/platform.h"
@@ -425,8 +426,27 @@ void PhysicalDevice::SetupBackendDeviceToggles(dawn::platform::Platform* platfor
         // TODO(crbug.com/dawn/342): Investigate emulation -- possibly expensive.
         deviceToggles->Default(Toggle::MetalDisableSamplerCompare, !haveSamplerCompare);
 
-        // TODO(crbug.com/363031535): Enable by default when possible
-        deviceToggles->Default(Toggle::MetalUseArgumentBuffers, false);
+#if DAWN_METAL4_ENABLED
+        if (@available(macOS 26.0, iOS 26.0, tvOS 26.0, visionOS 26.0, *)) {
+            if ([*mDevice supportsFamily:MTLGPUFamilyMetal4]) {
+                deviceToggles->Default(Toggle::UseMetal4, false);
+            } else {
+                deviceToggles->ForceSet(Toggle::UseMetal4, false);
+            }
+        } else
+#endif
+        {
+            deviceToggles->ForceSet(Toggle::UseMetal4, false);
+        }
+
+        if (deviceToggles->IsEnabled(Toggle::UseMetal4)) {
+            // Metal 4 requires Tier 2 Argument Buffers so that per-stage MTL4ArgumentTables
+            // only need the fixed 31-slot buffer table (detail::BufferSlots).
+            deviceToggles->ForceSet(Toggle::MetalUseArgumentBuffers, true);
+        } else {
+            // TODO(crbug.com/363031535): Enable by default when possible
+            deviceToggles->Default(Toggle::MetalUseArgumentBuffers, false);
+        }
 
         bool haveBaseVertexBaseInstance = true;
         // The iOS Simulator only advertises the MTLFeatureSet_iOS_GPUFamily2 feature set, but

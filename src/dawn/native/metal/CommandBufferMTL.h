@@ -38,6 +38,7 @@
 #include "src/dawn/native/Commands.h"
 #include "src/dawn/native/Error.h"
 #include "src/dawn/native/metal/MultiDrawEncoder.h"
+#include "src/dawn/native/metal/mtl4/Metal4Availability.h"
 
 namespace dawn::native {
 class CommandEncoder;
@@ -48,6 +49,9 @@ struct BeginRenderPassCmd;
 namespace dawn::native::metal {
 
 class CommandRecordingContext;
+#if DAWN_METAL4_ENABLED
+class CommandRecordingContextMTL4;
+#endif
 class Device;
 class Texture;
 class QuerySet;
@@ -64,6 +68,21 @@ void RecordCopyBufferToTexture(CommandRecordingContext* commandContext,
                                Aspect aspect,
                                const BlockExtent3D& copySize);
 
+#if DAWN_METAL4_ENABLED
+DAWN_METAL4_API_AVAILABLE MaybeError
+RecordCopyBufferToTextureMTL4(CommandRecordingContextMTL4* commandContext,
+                              id<MTLBuffer> mtlBuffer,
+                              uint64_t bufferSize,
+                              uint64_t offset,
+                              BlockCount blocksPerRow,
+                              BlockCount rowsPerImage,
+                              Texture* texture,
+                              uint32_t mipLevel,
+                              const BlockOrigin3D& origin,
+                              Aspect aspect,
+                              const BlockExtent3D& copySize);
+#endif
+
 class CommandBuffer final : public CommandBufferBase {
   public:
     static Ref<CommandBuffer> Create(CommandEncoder* encoder,
@@ -73,6 +92,10 @@ class CommandBuffer final : public CommandBufferBase {
     ~CommandBuffer() override;
 
     MaybeError RecordCommands(CommandRecordingContext* commandContext);
+#if DAWN_METAL4_ENABLED
+    DAWN_METAL4_API_AVAILABLE MaybeError
+    RecordCommandsMTL4(CommandRecordingContextMTL4* commandContext);
+#endif
 
   private:
     using CommandBufferBase::CommandBufferBase;
@@ -117,6 +140,52 @@ class CommandBuffer final : public CommandBufferBase {
                                      ResolveQuerySetCmd* cmd);
     void RecordWriteTimestamp(CommandRecordingContext* commandContext, WriteTimestampCmd* cmd);
     MaybeError RecordWriteBuffer(CommandRecordingContext* commandContext, WriteBufferCmd* cmd);
+
+#if DAWN_METAL4_ENABLED
+    DAWN_METAL4_API_AVAILABLE MaybeError
+    LazyClearSyncScopeMTL4(const SyncScopeResourceUsage& scope,
+                           CommandRecordingContextMTL4* commandContext);
+
+    DAWN_METAL4_API_AVAILABLE MaybeError
+    RecordBeginComputePassMTL4(CommandRecordingContextMTL4* commandContext,
+                               BeginComputePassCmd* cmd,
+                               PassIndex* nextComputePassNumber);
+    DAWN_METAL4_API_AVAILABLE MaybeError
+    RecordComputePassMTL4(CommandRecordingContextMTL4* commandContext,
+                          BeginComputePassCmd* computePassCmd,
+                          const ComputePassResourceUsage& resourceUsage);
+
+    DAWN_METAL4_API_AVAILABLE MaybeError
+    RecordBeginRenderPassMTL4(CommandRecordingContextMTL4* commandContext,
+                              BeginRenderPassCmd* cmd,
+                              PassIndex* nextRenderPassNumber);
+    DAWN_METAL4_API_AVAILABLE MaybeError
+    RecordRenderPassMTL4(CommandRecordingContextMTL4* commandContext,
+                         id<MTL4RenderCommandEncoder> encoder,
+                         BeginRenderPassCmd* renderPassCmd,
+                         EmptyOcclusionQueries* emptyOcclusionQueries,
+                         PassIndex renderPassIndex);
+
+    DAWN_METAL4_API_AVAILABLE MaybeError
+    RecordCopyBufferToBufferMTL4(CommandRecordingContextMTL4* commandContext,
+                                 CopyBufferToBufferCmd* cmd);
+    DAWN_METAL4_API_AVAILABLE MaybeError
+    RecordCopyBufferToTextureMTL4(CommandRecordingContextMTL4* commandContext,
+                                  CopyBufferToTextureCmd* cmd);
+    DAWN_METAL4_API_AVAILABLE MaybeError
+    RecordCopyTextureToBufferMTL4(CommandRecordingContextMTL4* commandContext,
+                                  CopyTextureToBufferCmd* cmd);
+    DAWN_METAL4_API_AVAILABLE MaybeError
+    RecordCopyTextureToTextureMTL4(CommandRecordingContextMTL4* commandContext,
+                                   CopyTextureToTextureCmd* cmd);
+    DAWN_METAL4_API_AVAILABLE MaybeError
+    RecordClearBufferMTL4(CommandRecordingContextMTL4* commandContext, ClearBufferCmd* cmd);
+    DAWN_METAL4_API_AVAILABLE MaybeError
+    RecordResolveQuerySetMTL4(CommandRecordingContextMTL4* commandContext,
+                              ResolveQuerySetCmd* cmd);
+    DAWN_METAL4_API_AVAILABLE MaybeError
+    RecordWriteBufferMTL4(CommandRecordingContextMTL4* commandContext, WriteBufferCmd* cmd);
+#endif
 };
 
 }  // namespace dawn::native::metal

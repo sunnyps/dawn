@@ -29,8 +29,10 @@
 #define SRC_DAWN_NATIVE_METAL_QUEUEMTL_H_
 
 #import <Metal/Metal.h>
+#import <QuartzCore/QuartzCore.h>
 
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 
@@ -41,10 +43,14 @@
 #include "src/dawn/native/WaitListEvent.h"
 #include "src/dawn/native/metal/CommandRecordingContext.h"
 #include "src/dawn/native/metal/SharedFenceMTL.h"
+#include "src/dawn/native/metal/mtl4/Metal4Availability.h"
 
 namespace dawn::native::metal {
 
 class Device;
+#if DAWN_METAL4_ENABLED
+class CommandRecordingContextMTL4;
+#endif
 
 class Queue final : public QueueBase {
   public:
@@ -52,6 +58,14 @@ class Queue final : public QueueBase {
 
     CommandRecordingContext* GetPendingCommandContext(SubmitMode submitMode = SubmitMode::Normal);
     MaybeError SubmitPendingCommandBuffer();
+
+#if DAWN_METAL4_ENABLED
+    CommandRecordingContextMTL4* GetPendingCommandContextMTL4(
+        SubmitMode submitMode = SubmitMode::Normal);
+    DAWN_METAL4_API_AVAILABLE void AddResidencySetMTL4(id<MTLResidencySet> residencySet);
+    DAWN_METAL4_API_AVAILABLE void RemoveResidencySetMTL4(id<MTLResidencySet> residencySet);
+    MaybeError PresentDrawableMTL4(id<CAMetalDrawable> drawable);
+#endif
 
     // TODO(crbug.com/444702048): Remove after migrating Chromium to commands scheduled futures.
     void WaitForCommandsToBeScheduled();
@@ -71,6 +85,10 @@ class Queue final : public QueueBase {
     MaybeError CheckExecutionError() const;
     void SetExecutionError(std::string error);
 
+#if DAWN_METAL4_ENABLED
+    DAWN_METAL4_API_AVAILABLE MaybeError SubmitPendingCommandBufferMTL4();
+#endif
+
     MaybeError SubmitImpl(Span<CommandBufferBase* const> commands) override;
     bool HasPendingCommands() const override;
     MaybeError SubmitPendingCommandsImpl() override;
@@ -81,6 +99,12 @@ class Queue final : public QueueBase {
 
     NSPRef<id<MTLCommandQueue>> mCommandQueue;
     CommandRecordingContext mCommandContext{this};
+
+#if DAWN_METAL4_ENABLED
+    // Stored as type-erased `id` so Queue does not require class-level API_AVAILABLE.
+    NSPRef<id> mMtl4CommandQueue;
+    std::unique_ptr<CommandRecordingContextMTL4> mCommandContextMTL4;
+#endif
 
     // The following fields will be accessed in an async Metal command buffer handler that can be
     // fired on a different thread so we guard access to them with mutexes.

@@ -35,6 +35,7 @@
 #include "src/dawn/common/NSRef.h"
 #include "src/dawn/native/ComputePipeline.h"
 #include "src/dawn/native/CreatePipelineAsyncEvent.h"
+#include "src/dawn/native/metal/mtl4/Metal4Availability.h"
 
 namespace dawn::native::metal {
 
@@ -50,6 +51,9 @@ class ComputePipeline final : public ComputePipelineBase {
     ~ComputePipeline() override;
 
     void Encode(id<MTLComputeCommandEncoder> encoder);
+#if DAWN_METAL4_ENABLED
+    DAWN_METAL4_API_AVAILABLE void EncodeMTL4(id<MTL4ComputeCommandEncoder> encoder);
+#endif
     MTLSize GetLocalWorkGroupSize() const;
 
   private:

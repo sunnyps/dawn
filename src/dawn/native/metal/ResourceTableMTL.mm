@@ -34,6 +34,9 @@
 #include "src/dawn/native/metal/DeviceMTL.h"
 #include "src/dawn/native/metal/SamplerMTL.h"
 #include "src/dawn/native/metal/UtilsMetal.h"
+#include "src/dawn/native/metal/mtl4/BarrierTrackerMTL4.h"
+#include "src/dawn/native/metal/mtl4/CommandRecordingContextMTL4.h"
+#include "src/dawn/native/metal/mtl4/ResidencyManagerMTL4.h"
 
 namespace dawn::native::metal {
 
@@ -58,12 +61,25 @@ MaybeError ResourceTable::Initialize() {
         // would be faster.
         // TODO(crbug.com/473444514): Investigate turning this into a WebGPU Buffer, then below we
         // can use the `GetMappedSpan` and remove the unsafe buffer.
-        mArgBuffer = AcquireNSPRef([device->GetMTLDevice()
-            newBufferWithLength:argBufferLength
-                        options:MTLResourceStorageModeShared]);
+        MTLResourceOptions options = MTLResourceStorageModeShared;
+        if (device->UseMetal4()) {
+            options |= MTLResourceHazardTrackingModeUntracked;
+        }
+        mArgBuffer = AcquireNSPRef([device->GetMTLDevice() newBufferWithLength:argBufferLength
+                                                                       options:options]);
         if (mArgBuffer == nil) {
             return DAWN_OUT_OF_MEMORY_ERROR("Failed to allocate resource table argument buffer.");
         }
+
+#if DAWN_METAL4_ENABLED
+        if (device->UseMetal4()) {
+            if (@available(macOS 26.0, iOS 26.0, tvOS 26.0, visionOS 26.0, *)) {
+                if (auto* residency = device->GetResidencyManagerMTL4()) {
+                    residency->AddAllocation(mArgBuffer.Get());
+                }
+            }
+        }
+#endif
 
         mTextureViews.resize(GetSizeWithDefaultResources());
 
@@ -102,6 +118,75 @@ MaybeError ResourceTable::ApplyPendingUpdates(
     }
     return {};
 }
+
+#if DAWN_METAL4_ENABLED
+MaybeError ResourceTable::ApplyPendingUpdatesMTL4(
+    CommandRecordingContextMTL4* recordingContext,
+    const absl::flat_hash_set<TextureBase*>& writableTextures) {
+    DAWN_TRY(ApplyDirtySlotUpdatesWith(
+        writableTextures,
+        [&](const std::vector<MetadataUpdate>& metadataUpdates,
+            const std::vector<ResourceDiff>& resourceDiffs,
+            const absl::flat_hash_set<raw_ptr<TextureBase>>& texturesToTransition) -> MaybeError {
+            if (!texturesToTransition.empty()) {
+                DAWN_TRY(TransitionResourcesMTL4(recordingContext, texturesToTransition));
+            }
+            if (!metadataUpdates.empty()) {
+                DAWN_TRY(UpdateMetadataBufferMTL4(recordingContext, metadataUpdates));
+            }
+            if (!resourceDiffs.empty()) {
+                DAWN_TRY(UpdateResourceBindings(resourceDiffs));
+            }
+            return {};
+        }));
+    return {};
+}
+
+MaybeError ResourceTable::TransitionResourcesMTL4(
+    CommandRecordingContextMTL4* recordingContext,
+    const absl::flat_hash_set<raw_ptr<TextureBase>>& textures) {
+    for (const auto& texture : textures) {
+        Texture* textureBackend = ToBackend(texture);
+        textureBackend->SynchronizeTextureBeforeUseMTL4(recordingContext);
+        DAWN_TRY(textureBackend->EnsureSubresourceContentInitializedMTL4(
+            recordingContext, texture->GetAllSubresources()));
+    }
+    return {};
+}
+
+MaybeError ResourceTable::UpdateMetadataBufferMTL4(CommandRecordingContextMTL4* recordingContext,
+                                                   const std::vector<MetadataUpdate>& updates) {
+    DAWN_ASSERT(!updates.empty());
+
+    Buffer* metadataBuffer = ToBackend(GetMetadataBuffer());
+    return GetDevice()->GetDynamicUploader()->WithUploadReservation(
+        sizeof(uint32_t) * updates.size(), kCopyBufferToBufferOffsetAlignment,
+        [&](UploadReservation reservation) -> MaybeError {
+            Span<uint32_t> stagedData = ReinterpretSpan<uint32_t>(reservation.mappedData);
+            Buffer* srcBuffer = ToBackend(reservation.buffer);
+            id<MTLBuffer> uploadBuffer = srcBuffer->GetMTLBuffer();
+            id<MTLBuffer> dstBuffer = metadataBuffer->GetMTLBuffer();
+
+            id<MTL4ComputeCommandEncoder> encoder;
+            DAWN_TRY_ASSIGN(encoder, recordingContext->EnsureCompute());
+            mtl4::TransitionBufferForCopy(encoder, recordingContext->GetCurrentEncoderId(),
+                                          srcBuffer, /*isWrite=*/false);
+            mtl4::TransitionBufferForCopy(encoder, recordingContext->GetCurrentEncoderId(),
+                                          metadataBuffer, /*isWrite=*/true);
+
+            for (auto [i, update] : Enumerate(updates)) {
+                DAWN_ASSERT((update.data & 0xFFFF0000) == 0);
+                stagedData[i] = update.data;
+                [encoder copyFromBuffer:uploadBuffer
+                           sourceOffset:reservation.offsetInBuffer + i * sizeof(uint32_t)
+                               toBuffer:dstBuffer
+                      destinationOffset:update.offset
+                                   size:sizeof(uint32_t)];
+            }
+            return {};
+        });
+}
+#endif
 
 MaybeError ResourceTable::TransitionResources(
     CommandRecordingContext* recordingContext,
@@ -238,6 +323,15 @@ id<MTLBuffer> ResourceTable::GetArgBuffer() const {
 }
 
 void ResourceTable::DestroyImpl(DestroyReason reason) {
+#if DAWN_METAL4_ENABLED
+    if (mArgBuffer != nil) {
+        if (@available(macOS 26.0, iOS 26.0, tvOS 26.0, visionOS 26.0, *)) {
+            if (auto* residency = ToBackend(GetDevice())->GetResidencyManagerMTL4()) {
+                residency->RemoveAllocationDeferred(mArgBuffer.Get());
+            }
+        }
+    }
+#endif
     mArgBuffer = nullptr;
     mTextureViews.clear();
     ResourceTableBase::DestroyImpl(reason);

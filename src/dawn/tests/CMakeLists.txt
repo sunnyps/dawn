@@ -631,6 +631,7 @@ set(unittest_sources
     "unittests/native/ImmediatesTrackerTests.cpp"
     "unittests/native/LimitsTests.cpp"
     "unittests/native/MemoryInstrumentationTests.cpp"
+    "unittests/native/Metal4BarrierStateTests.cpp"
     "unittests/native/ObjectContentHasherTests.cpp"
     "unittests/native/ShaderModuleTests.cpp"
     "unittests/native/SkipValidationTests.cpp"

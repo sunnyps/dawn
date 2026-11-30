@@ -451,6 +451,7 @@ source_set("sources") {
     "WaitListEvent.h",
     "dawn_platform.cpp",
     "dawn_platform.h",
+    "metal/mtl4/BarrierStateMTL4.h",
     "stream/BlobSource.cpp",
     "stream/BlobSource.h",
     "stream/ByteVectorSink.cpp",
@@ -755,6 +756,20 @@ source_set("sources") {
       "metal/TextureMTL.mm",
       "metal/UtilsMetal.h",
       "metal/UtilsMetal.mm",
+      "metal/mtl4/BarrierTrackerMTL4.h",
+      "metal/mtl4/BarrierTrackerMTL4.mm",
+      "metal/mtl4/BindGroupTrackerMTL4.h",
+      "metal/mtl4/CommandAllocatorPoolMTL4.h",
+      "metal/mtl4/CommandAllocatorPoolMTL4.mm",
+      "metal/mtl4/CommandBufferMTL4.mm",
+      "metal/mtl4/CommandRecordingContextMTL4.h",
+      "metal/mtl4/CommandRecordingContextMTL4.mm",
+      "metal/mtl4/ImmediatesTrackerMTL4.h",
+      "metal/mtl4/InlineUploadBufferMTL4.h",
+      "metal/mtl4/InlineUploadBufferMTL4.mm",
+      "metal/mtl4/Metal4Availability.h",
+      "metal/mtl4/ResidencyManagerMTL4.h",
+      "metal/mtl4/ResidencyManagerMTL4.mm",
     ]
 
     # If a "build with ARC" config is present, remove it.

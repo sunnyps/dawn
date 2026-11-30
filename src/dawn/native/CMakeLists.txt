@@ -167,6 +167,7 @@ set(private_headers
     "VisitableMembers.h"
     "WaitAnySystemEvent.h"
     "WaitListEvent.h"
+    "metal/mtl4/BarrierStateMTL4.h"
     "webgpu_absl_format.h"
 )
 
@@ -553,6 +554,14 @@ if (DAWN_ENABLE_METAL)
         "metal/SwapChainMTL.h"
         "metal/TextureMTL.h"
         "metal/UtilsMetal.h"
+        "metal/mtl4/BarrierTrackerMTL4.h"
+        "metal/mtl4/BindGroupTrackerMTL4.h"
+        "metal/mtl4/CommandAllocatorPoolMTL4.h"
+        "metal/mtl4/CommandRecordingContextMTL4.h"
+        "metal/mtl4/ImmediatesTrackerMTL4.h"
+        "metal/mtl4/InlineUploadBufferMTL4.h"
+        "metal/mtl4/Metal4Availability.h"
+        "metal/mtl4/ResidencyManagerMTL4.h"
     )
     list(APPEND sources
         "metal/BackendMTL.mm"
@@ -577,6 +586,12 @@ if (DAWN_ENABLE_METAL)
         "metal/SwapChainMTL.mm"
         "metal/TextureMTL.mm"
         "metal/UtilsMetal.mm"
+        "metal/mtl4/BarrierTrackerMTL4.mm"
+        "metal/mtl4/CommandAllocatorPoolMTL4.mm"
+        "metal/mtl4/CommandBufferMTL4.mm"
+        "metal/mtl4/CommandRecordingContextMTL4.mm"
+        "metal/mtl4/InlineUploadBufferMTL4.mm"
+        "metal/mtl4/ResidencyManagerMTL4.mm"
         "Surface_metal.mm"
     )
     if (DAWN_TARGET_MACOS)

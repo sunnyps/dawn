@@ -55,6 +55,11 @@
 #include "src/dawn/native/metal/SwapChainMTL.h"
 #include "src/dawn/native/metal/TextureMTL.h"
 #include "src/dawn/native/metal/UtilsMetal.h"
+#include "src/dawn/native/metal/mtl4/BarrierTrackerMTL4.h"
+#include "src/dawn/native/metal/mtl4/CommandAllocatorPoolMTL4.h"
+#include "src/dawn/native/metal/mtl4/CommandRecordingContextMTL4.h"
+#include "src/dawn/native/metal/mtl4/InlineUploadBufferMTL4.h"
+#include "src/dawn/native/metal/mtl4/ResidencyManagerMTL4.h"
 #include "src/dawn/platform/tracing/TraceEvent.h"
 #include "src/utils/platform.h"
 
@@ -165,9 +170,25 @@ MaybeError Device::Initialize(const UnpackedPtr<DeviceDescriptor>& descriptor) {
     StartTrace();
 
     mFencedReferencer = AcquireRef(new FencedReferencer(this));
+#if DAWN_METAL4_ENABLED
+    if (UseMetal4()) {
+        if (@available(macOS 26.0, iOS 26.0, tvOS 26.0, visionOS 26.0, *)) {
+            DAWN_TRY_ASSIGN(mResidencyManagerMTL4, ResidencyManagerMTL4::Create(this));
+            mCommandAllocatorPoolMTL4 = AcquireRef(new CommandAllocatorPoolMTL4(this));
+            mInlineUploadBufferMTL4 = AcquireRef(new InlineUploadBufferMTL4(this));
+        }
+    }
+#endif
     Ref<Queue> queue;
     DAWN_TRY_ASSIGN(queue, Queue::Create(this, &descriptor->defaultQueue));
     queue->RegisterSerialProcessor(QueuePriority::BestEffort, mFencedReferencer);
+#if DAWN_METAL4_ENABLED
+    if (UseMetal4()) {
+        queue->RegisterSerialProcessor(QueuePriority::BestEffort, mResidencyManagerMTL4);
+        queue->RegisterSerialProcessor(QueuePriority::BestEffort, mCommandAllocatorPoolMTL4);
+        queue->RegisterSerialProcessor(QueuePriority::BestEffort, mInlineUploadBufferMTL4);
+    }
+#endif
 
     if (mIsTimestampQueryEnabled && !IsToggleEnabled(Toggle::DisableTimestampQueryConversion)) {
         // Make a best guess of timestamp period based on device vendor info, and converge it to
@@ -328,6 +349,28 @@ FencedReferencer& Device::GetFencedReferencer() const {
     return *mFencedReferencer.Get();
 }
 
+bool Device::UseMetal4() const {
+#if DAWN_METAL4_ENABLED
+    return IsToggleEnabled(Toggle::UseMetal4);
+#else
+    return false;
+#endif
+}
+
+#if DAWN_METAL4_ENABLED
+ResidencyManagerMTL4* Device::GetResidencyManagerMTL4() const {
+    return mResidencyManagerMTL4.Get();
+}
+
+CommandAllocatorPoolMTL4* Device::GetCommandAllocatorPoolMTL4() const {
+    return mCommandAllocatorPoolMTL4.Get();
+}
+
+InlineUploadBufferMTL4* Device::GetInlineUploadBufferMTL4() const {
+    return mInlineUploadBufferMTL4.Get();
+}
+#endif
+
 MaybeError Device::CopyFromStagingToBuffer(BufferBase* source,
                                            uint64_t sourceOffset,
                                            BufferBase* destination,
@@ -336,6 +379,33 @@ MaybeError Device::CopyFromStagingToBuffer(BufferBase* source,
     // Metal validation layers forbid  0-sized copies, assert it is skipped prior to calling
     // this function.
     DAWN_ASSERT(size != 0);
+
+#if DAWN_METAL4_ENABLED
+    if (UseMetal4()) {
+        if (@available(macOS 26.0, iOS 26.0, tvOS 26.0, visionOS 26.0, *)) {
+            CommandRecordingContextMTL4* commandContext =
+                ToBackend(GetQueue())->GetPendingCommandContextMTL4(QueueBase::SubmitMode::Passive);
+            Buffer* srcBuffer = ToBackend(source);
+            Buffer* dstBuffer = ToBackend(destination);
+            DAWN_TRY(dstBuffer->EnsureDataInitializedAsDestinationMTL4(commandContext,
+                                                                       destinationOffset, size));
+            dstBuffer->TrackUsage();
+
+            id<MTL4ComputeCommandEncoder> encoder;
+            DAWN_TRY_ASSIGN(encoder, commandContext->EnsureCompute());
+            mtl4::TransitionBufferForCopy(encoder, commandContext->GetCurrentEncoderId(), srcBuffer,
+                                          /*isWrite=*/false);
+            mtl4::TransitionBufferForCopy(encoder, commandContext->GetCurrentEncoderId(), dstBuffer,
+                                          /*isWrite=*/true);
+            [encoder copyFromBuffer:srcBuffer->GetMTLBuffer()
+                       sourceOffset:sourceOffset
+                           toBuffer:dstBuffer->GetMTLBuffer()
+                  destinationOffset:destinationOffset
+                               size:size];
+            return {};
+        }
+    }
+#endif
 
     ToBackend(destination)
         ->EnsureDataInitializedAsDestination(
@@ -363,6 +433,41 @@ MaybeError Device::CopyFromStagingToTextureImpl(BufferBase* source,
                                                 const Extent3D& copySizePixels) {
     Texture* texture = ToBackend(dst.texture.Get());
     const TypedTexelBlockInfo& blockInfo = GetBlockInfo(dst);
+
+#if DAWN_METAL4_ENABLED
+    if (UseMetal4()) {
+        if (@available(macOS 26.0, iOS 26.0, tvOS 26.0, visionOS 26.0, *)) {
+            texture->SynchronizeTextureBeforeUseMTL4(
+                ToBackend(GetQueue())->GetPendingCommandContextMTL4());
+            CommandRecordingContextMTL4* commandContext =
+                ToBackend(GetQueue())->GetPendingCommandContextMTL4(QueueBase::SubmitMode::Passive);
+
+            SubresourceRange range = GetSubresourcesAffectedByCopy(dst, copySizePixels);
+            if (IsCompleteSubresourceCopiedTo(dst.texture.Get(), copySizePixels, dst.mipLevel,
+                                              dst.aspect)) {
+                texture->SetIsSubresourceContentInitialized(true, range);
+            } else {
+                DAWN_TRY(texture->EnsureSubresourceContentInitializedMTL4(commandContext, range));
+            }
+
+            Buffer* srcBuffer = ToBackend(source);
+            id<MTL4ComputeCommandEncoder> encoder;
+            DAWN_TRY_ASSIGN(encoder, commandContext->EnsureCompute());
+            mtl4::TransitionBufferForCopy(encoder, commandContext->GetCurrentEncoderId(), srcBuffer,
+                                          /*isWrite=*/false);
+            mtl4::TransitionTextureForCopy(encoder, commandContext->GetCurrentEncoderId(), texture,
+                                           range, /*isWrite=*/true);
+
+            return RecordCopyBufferToTextureMTL4(
+                commandContext, srcBuffer->GetMTLBuffer(), source->GetSize(), dataLayout.offset,
+                blockInfo.BytesToBlocks(dataLayout.bytesPerRow),
+                BlockCount(dataLayout.rowsPerImage), texture, dst.mipLevel,
+                blockInfo.ToBlock(dst.origin), dst.aspect,
+                blockInfo.ToBlock(TexelExtent3D(copySizePixels)));
+        }
+    }
+#endif
+
     texture->SynchronizeTextureBeforeUse(ToBackend(GetQueue())->GetPendingCommandContext());
     DAWN_TRY(EnsureDestinationTextureInitialized(
         ToBackend(GetQueue())->GetPendingCommandContext(QueueBase::SubmitMode::Passive), texture,
@@ -386,6 +491,14 @@ void Device::DestroyImpl(DestroyReason reason) {
     // - It may be called when the last ref to the device is dropped and the device
     //   is implicitly destroyed. This case is thread-safe because there are no
     //   other threads using the device since there are no other live refs.
+#if DAWN_METAL4_ENABLED
+    if (mInlineUploadBufferMTL4 != nullptr) {
+        mInlineUploadBufferMTL4->Destroy();
+        mInlineUploadBufferMTL4 = nullptr;
+    }
+    mCommandAllocatorPoolMTL4 = nullptr;
+    mResidencyManagerMTL4 = nullptr;
+#endif
     mCounterSampleBufferAllocator = nullptr;
     mFencedReferencer = nullptr;
     mMtlDevice = nullptr;

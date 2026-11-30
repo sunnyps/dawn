@@ -30,6 +30,7 @@
 #include "src/dawn/common/Math.h"
 #include "src/dawn/native/metal/DeviceMTL.h"
 #include "src/dawn/native/metal/UtilsMetal.h"
+#include "src/dawn/native/metal/mtl4/ResidencyManagerMTL4.h"
 #include "src/utils/platform.h"
 
 namespace dawn::native::metal {
@@ -161,15 +162,27 @@ MaybeError QuerySet::Initialize() {
         case wgpu::QueryType::Occlusion: {
             // Create buffer for writing 64-bit results.
             NSUInteger bufferSize = std::max(ToQueryStorageSize(GetQueryCount()), 4u);
-            mVisibilityBuffer = AcquireNSPRef([device->GetMTLDevice()
-                newBufferWithLength:bufferSize
-                            options:MTLResourceStorageModePrivate]);
+            MTLResourceOptions options = MTLResourceStorageModePrivate;
+            if (device->UseMetal4()) {
+                options |= MTLResourceHazardTrackingModeUntracked;
+            }
+            mVisibilityBuffer = AcquireNSPRef(
+                [device->GetMTLDevice() newBufferWithLength:bufferSize options:options]);
             SetDebugName(GetDevice(), mVisibilityBuffer.Get(), "Dawn_QuerySet_VisibilityBuffer",
                          GetLabel());
 
             if (mVisibilityBuffer == nil) {
                 return DAWN_OUT_OF_MEMORY_ERROR("Failed to allocate query set.");
             }
+#if DAWN_METAL4_ENABLED
+            if (device->UseMetal4()) {
+                if (@available(macOS 26.0, iOS 26.0, tvOS 26.0, visionOS 26.0, *)) {
+                    if (auto* residency = device->GetResidencyManagerMTL4()) {
+                        residency->AddAllocation(mVisibilityBuffer.Get());
+                    }
+                }
+            }
+#endif
             break;
         }
         case wgpu::QueryType::Timestamp: {
@@ -220,6 +233,15 @@ void QuerySet::DestroyImpl(DestroyReason reason) {
     //   other threads using the query set since there are no other live refs.
     QuerySetBase::DestroyImpl(reason);
 
+#if DAWN_METAL4_ENABLED
+    if (mVisibilityBuffer != nil) {
+        if (@available(macOS 26.0, iOS 26.0, tvOS 26.0, visionOS 26.0, *)) {
+            if (auto* residency = ToBackend(GetDevice())->GetResidencyManagerMTL4()) {
+                residency->RemoveAllocationDeferred(mVisibilityBuffer.Get());
+            }
+        }
+    }
+#endif
     mVisibilityBuffer = nullptr;
 
     if (mCounterSampleBufferAllocation.buffer != nil) {

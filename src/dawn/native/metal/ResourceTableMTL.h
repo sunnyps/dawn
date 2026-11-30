@@ -36,11 +36,15 @@
 #include "src/dawn/native/Error.h"
 #include "src/dawn/native/ResourceTable.h"
 #include "src/dawn/native/metal/TextureMTL.h"
+#include "src/dawn/native/metal/mtl4/Metal4Availability.h"
 
 namespace dawn::native::metal {
 
 class Device;
 class CommandRecordingContext;
+#if DAWN_METAL4_ENABLED
+class CommandRecordingContextMTL4;
+#endif
 
 class ResourceTable final : public ResourceTableBase {
   public:
@@ -50,6 +54,11 @@ class ResourceTable final : public ResourceTableBase {
     // Apply updates to resources or to the metadata buffers that are pending.
     MaybeError ApplyPendingUpdates(CommandRecordingContext* recordingContext,
                                    const absl::flat_hash_set<TextureBase*>& writableTextures);
+#if DAWN_METAL4_ENABLED
+    DAWN_METAL4_API_AVAILABLE MaybeError
+    ApplyPendingUpdatesMTL4(CommandRecordingContextMTL4* recordingContext,
+                            const absl::flat_hash_set<TextureBase*>& writableTextures);
+#endif
 
     id<MTLBuffer> GetArgBuffer() const;
 
@@ -70,6 +79,14 @@ class ResourceTable final : public ResourceTableBase {
                                    const absl::flat_hash_set<raw_ptr<TextureBase>>& textures);
     MaybeError UpdateMetadataBuffer(CommandRecordingContext* recordingContext,
                                     const std::vector<MetadataUpdate>& updates);
+#if DAWN_METAL4_ENABLED
+    DAWN_METAL4_API_AVAILABLE MaybeError
+    TransitionResourcesMTL4(CommandRecordingContextMTL4* recordingContext,
+                            const absl::flat_hash_set<raw_ptr<TextureBase>>& textures);
+    DAWN_METAL4_API_AVAILABLE MaybeError
+    UpdateMetadataBufferMTL4(CommandRecordingContextMTL4* recordingContext,
+                             const std::vector<MetadataUpdate>& updates);
+#endif
     MaybeError UpdateResourceBindings(const std::vector<ResourceDiff>& diffs);
 
     NSPRef<id<MTLBuffer>> mArgBuffer;

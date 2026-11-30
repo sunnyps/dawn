@@ -881,6 +881,9 @@ static constexpr ToggleEnumAndInfoList kToggleNameAndInfoList = {{
      {"use_spirv_subgroup_uniform_control_flow",
       "Use SPIR-V subgroup uniform control flow execution mode if supported by the device.",
       "https://crbug.com/379673383", ToggleStage::Device}},
+    {Toggle::UseMetal4,
+     {"use_metal4", "Enable the experimental Metal 4 core API backend path on supported devices.",
+      "https://crbug.com/dawn", ToggleStage::Device}},
     {Toggle::WaitIsThreadSafe,
      {"wait_is_thread_safe",
       "WaitFor* functions are thread-safe and can be called without the device-lock if implicit "

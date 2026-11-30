@@ -45,6 +45,10 @@
 #include "src/dawn/native/PhysicalDevice.h"
 #include "src/dawn/native/metal/CommandBufferMTL.h"
 #include "src/dawn/native/metal/DeviceMTL.h"
+#include "src/dawn/native/metal/mtl4/CommandAllocatorPoolMTL4.h"
+#include "src/dawn/native/metal/mtl4/CommandRecordingContextMTL4.h"
+#include "src/dawn/native/metal/mtl4/InlineUploadBufferMTL4.h"
+#include "src/dawn/native/metal/mtl4/ResidencyManagerMTL4.h"
 #include "src/dawn/platform/tracing/TraceEvent.h"
 #include "src/utils/assert.h"
 #include "src/utils/compiler.h"
@@ -79,6 +83,15 @@ Queue::~Queue() = default;
 void Queue::DestroyImpl(DestroyReason reason) {
     // Forget all pending commands.
     mCommandContext.AcquireCommands();
+#if DAWN_METAL4_ENABLED
+    if (mCommandContextMTL4 != nullptr) {
+        if (@available(macOS 26.0, iOS 26.0, tvOS 26.0, visionOS 26.0, *)) {
+            mCommandContextMTL4->AcquirePendingSubmission();
+        }
+        mCommandContextMTL4.reset();
+    }
+    mMtl4CommandQueue = nullptr;
+#endif
     UpdateCommandsScheduledEvents(kMaxExecutionSerial);
     mLastSubmittedCommands->Reset();
     mCommandQueue = nullptr;
@@ -88,7 +101,33 @@ void Queue::DestroyImpl(DestroyReason reason) {
 }
 
 MaybeError Queue::Initialize() {
-    id<MTLDevice> mtlDevice = ToBackend(GetDevice())->GetMTLDevice();
+    Device* device = ToBackend(GetDevice());
+    id<MTLDevice> mtlDevice = device->GetMTLDevice();
+
+    mMtlSharedEvent.Acquire([mtlDevice newSharedEvent]);
+    if (mMtlSharedEvent == nil) {
+        return DAWN_UNRECOVERABLE_ERROR("Failed to create MTLSharedEvent.");
+    }
+    DAWN_TRY_ASSIGN(mSharedFence, GetOrCreateSharedFence());
+
+#if DAWN_METAL4_ENABLED
+    if (device->UseMetal4()) {
+        if (@available(macOS 26.0, iOS 26.0, tvOS 26.0, visionOS 26.0, *)) {
+            NSPRef<id<MTL4CommandQueue>> mtl4Queue =
+                AcquireNSPRef([mtlDevice newMTL4CommandQueue]);
+            if (mtl4Queue == nil) {
+                return DAWN_UNRECOVERABLE_ERROR("Failed to allocate MTL4CommandQueue.");
+            }
+            if (auto* residency = device->GetResidencyManagerMTL4()) {
+                [*mtl4Queue addResidencySet:residency->GetMTLResidencySet()];
+            }
+            mMtl4CommandQueue = mtl4Queue.Get();
+            mCommandContextMTL4 = std::make_unique<CommandRecordingContextMTL4>(device, this);
+            DAWN_TRY(mCommandContextMTL4->Initialize());
+            return {};
+        }
+    }
+#endif
 
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
     if (@available(macOS 15.0, *)) {
@@ -132,12 +171,6 @@ MaybeError Queue::Initialize() {
         return DAWN_UNRECOVERABLE_ERROR("Failed to allocate MTLCommandQueue.");
     }
 
-    mMtlSharedEvent.Acquire([mtlDevice newSharedEvent]);
-    if (mMtlSharedEvent == nil) {
-        return DAWN_UNRECOVERABLE_ERROR("Failed to create MTLSharedEvent.");
-    }
-    DAWN_TRY_ASSIGN(mSharedFence, GetOrCreateSharedFence());
-
     return mCommandContext.PrepareNextCommandBuffer(*mCommandQueue);
 }
 
@@ -157,6 +190,13 @@ void Queue::UpdateCommandsScheduledEvents(ExecutionSerial scheduledSerial) {
 MaybeError Queue::WaitForIdleForDestructionImpl() {
     // Forget all pending commands.
     mCommandContext.AcquireCommands();
+#if DAWN_METAL4_ENABLED
+    if (mCommandContextMTL4 != nullptr) {
+        if (@available(macOS 26.0, iOS 26.0, tvOS 26.0, visionOS 26.0, *)) {
+            mCommandContextMTL4->AcquirePendingSubmission();
+        }
+    }
+#endif
 
     DAWN_TRY(WaitForQueueSerial(GetLastSubmittedCommandSerial(),
                                 std::numeric_limits<Nanoseconds>::max()));
@@ -170,6 +210,14 @@ void Queue::WaitForCommandsToBeScheduled() {
     if (GetDevice()->ConsumedError(SubmitPendingCommandBuffer())) {
         return;
     }
+
+#if DAWN_METAL4_ENABLED
+    if (ToBackend(GetDevice())->UseMetal4()) {
+        // Metal 4 commits directly on MTL4CommandQueue; once SubmitPendingCommandBuffer() returns,
+        // work has already been committed to the queue.
+        return;
+    }
+#endif
 
     // Only lock the object while we take a reference to it, otherwise we could block further
     // progress if the driver calls the scheduled handler (which also acquires the lock) before
@@ -186,17 +234,24 @@ FutureID Queue::GetCommandsScheduledFuture() {
     auto commandsScheduledEvent = AcquireRef(new CommandsScheduledEvent());
     bool alreadyScheduled = false;
 
-    mCommandsScheduledEvents.Use([&](auto events) {
-        // `mLastSubmittedCommands` is set to null when the scheduled handler has run in which case
-        // the commands are already scheduled; otherwise enqueue the event for completion later.
-        // There's no race since `mLastSubmittedCommands` is cleared first in the scheduled handler
-        // and we don't enqueue our new event if that has already happened.
-        if (mLastSubmittedCommands->Get() == nullptr) {
-            alreadyScheduled = true;
-        } else {
-            events->Enqueue(commandsScheduledEvent, GetLastSubmittedCommandSerial());
-        }
-    });
+#if DAWN_METAL4_ENABLED
+    if (ToBackend(GetDevice())->UseMetal4()) {
+        alreadyScheduled = true;
+    } else
+#endif
+    {
+        mCommandsScheduledEvents.Use([&](auto events) {
+            // `mLastSubmittedCommands` is set to null when the scheduled handler has run in which
+            // case the commands are already scheduled; otherwise enqueue the event for completion
+            // later. There's no race since `mLastSubmittedCommands` is cleared first in the
+            // scheduled handler and we don't enqueue our new event if that has already happened.
+            if (mLastSubmittedCommands->Get() == nullptr) {
+                alreadyScheduled = true;
+            } else {
+                events->Enqueue(commandsScheduledEvent, GetLastSubmittedCommandSerial());
+            }
+        });
+    }
 
     auto* eventManager = GetDevice()->GetInstance()->GetEventManager();
     if (alreadyScheduled) {
@@ -212,6 +267,43 @@ CommandRecordingContext* Queue::GetPendingCommandContext(SubmitMode submitMode) 
     mCommandContext.MarkUsed();
     return &mCommandContext;
 }
+
+#if DAWN_METAL4_ENABLED
+CommandRecordingContextMTL4* Queue::GetPendingCommandContextMTL4(SubmitMode submitMode) {
+    DAWN_ASSERT(mCommandContextMTL4 != nullptr);
+    if (submitMode == SubmitMode::Normal) {
+        mCommandContextMTL4->SetNeedsSubmit();
+    }
+    mCommandContextMTL4->MarkUsed();
+    return mCommandContextMTL4.get();
+}
+
+void Queue::AddResidencySetMTL4(id<MTLResidencySet> residencySet) {
+    if (mMtl4CommandQueue != nil && residencySet != nil) {
+        id<MTL4CommandQueue> mtl4Queue = mMtl4CommandQueue.Get();
+        [mtl4Queue addResidencySet:residencySet];
+    }
+}
+
+void Queue::RemoveResidencySetMTL4(id<MTLResidencySet> residencySet) {
+    if (mMtl4CommandQueue != nil && residencySet != nil) {
+        id<MTL4CommandQueue> mtl4Queue = mMtl4CommandQueue.Get();
+        [mtl4Queue removeResidencySet:residencySet];
+    }
+}
+
+MaybeError Queue::PresentDrawableMTL4(id<CAMetalDrawable> drawable) {
+    DAWN_TRY(SubmitPendingCommandBuffer());
+    if (@available(macOS 26.0, iOS 26.0, tvOS 26.0, visionOS 26.0, *)) {
+        if (mMtl4CommandQueue != nil && drawable != nil) {
+            id<MTL4CommandQueue> mtl4Queue = mMtl4CommandQueue.Get();
+            [mtl4Queue signalDrawable:drawable];
+            [drawable present];
+        }
+    }
+    return {};
+}
+#endif
 
 MaybeError Queue::CheckExecutionError() const {
     return mExecutionError.Use([](auto executionError) -> MaybeError {
@@ -230,7 +322,158 @@ void Queue::SetExecutionError(std::string error) {
     });
 }
 
+#if DAWN_METAL4_ENABLED
+MaybeError Queue::SubmitPendingCommandBufferMTL4() {
+    DAWN_TRY(CheckExecutionError());
+
+    if (mCommandContextMTL4 == nullptr || !mCommandContextMTL4->NeedsSubmit()) {
+        return {};
+    }
+
+    Device* device = ToBackend(GetDevice());
+    id<MTL4CommandQueue> mtl4Queue = mMtl4CommandQueue.Get();
+    DAWN_ASSERT(mtl4Queue != nil);
+
+    std::vector<QueuedOpMTL4> ops = mCommandContextMTL4->AcquirePendingSubmission();
+
+    // Ensure at least one command buffer commit exists so the MTL4CommitFeedbackHandler always
+    // executes to advance Dawn's completed ExecutionSerial.
+    bool hasCommitOp = false;
+    for (const QueuedOpMTL4& op : ops) {
+        if (std::holds_alternative<CommitCommandBufferOpMTL4>(op)) {
+            hasCommitOp = true;
+            break;
+        }
+    }
+    if (!hasCommitOp) {
+        CommandAllocatorPoolMTL4* pool = device->GetCommandAllocatorPoolMTL4();
+        NSPRef<id<MTL4CommandAllocator>> allocator;
+        NSPRef<id<MTL4CommandBuffer>> cb;
+        DAWN_TRY_ASSIGN(allocator, pool->AcquireAllocator());
+        DAWN_TRY_ASSIGN(cb, pool->AcquireCommandBuffer());
+        [*cb beginCommandBufferWithAllocator:allocator.Get()];
+        [*cb endCommandBuffer];
+        ops.push_back(CommitCommandBufferOpMTL4{cb.Get(), allocator.Get()});
+    }
+
+    // Commit staged residency set additions/removals before submitting command buffers.
+    if (auto* residency = device->GetResidencyManagerMTL4()) {
+        residency->CommitIfDirty();
+    }
+
+    ExecutionSerial pendingSerial = GetPendingCommandSerial();
+    if (auto* uploadBuffer = device->GetInlineUploadBufferMTL4()) {
+        uploadBuffer->FinishSubmission(pendingSerial);
+    }
+
+    // Find the index of the final CommitCommandBufferOpMTL4 so its feedback handler advances
+    // Dawn's completed serial.
+    size_t lastCommitOpIndex = 0;
+    for (size_t i = 0; i < ops.size(); ++i) {
+        if (std::holds_alternative<CommitCommandBufferOpMTL4>(ops[i])) {
+            lastCommitOpIndex = i;
+        }
+    }
+
+    TRACE_EVENT_BEGIN(DAWN_TRACE_CATEGORY("gpu_work"), "DeviceMTL4::SubmitPendingCommandBuffer",
+                      perfetto::NamedTrack("DeviceMTL::CommandBuffer", uint64_t{pendingSerial}));
+
+    CommandAllocatorPoolMTL4* pool = device->GetCommandAllocatorPoolMTL4();
+    for (size_t i = 0; i < ops.size();) {
+        if (std::holds_alternative<WaitSharedEventOpMTL4>(ops[i])) {
+            const auto& waitOp = std::get<WaitSharedEventOpMTL4>(ops[i]);
+            [mtl4Queue waitForEvent:static_cast<id<MTLSharedEvent>>(waitOp.event.Get())
+                              value:waitOp.value];
+            ++i;
+            continue;
+        }
+        if (std::holds_alternative<WaitDrawableOpMTL4>(ops[i])) {
+            const auto& waitOp = std::get<WaitDrawableOpMTL4>(ops[i]);
+            [mtl4Queue waitForDrawable:waitOp.drawable.Get()];
+            ++i;
+            continue;
+        }
+
+        // Batch consecutive CommitCommandBufferOpMTL4 operations into one commit:count:options:.
+        std::vector<id<MTL4CommandBuffer>> rawCommandBuffers;
+        std::vector<CommitCommandBufferOpMTL4> batchEntries;
+        bool isFinalBatch = false;
+        while (i < ops.size() && std::holds_alternative<CommitCommandBufferOpMTL4>(ops[i])) {
+            if (i == lastCommitOpIndex) {
+                isFinalBatch = true;
+            }
+            auto entry = std::move(std::get<CommitCommandBufferOpMTL4>(ops[i]));
+            rawCommandBuffers.push_back(
+                static_cast<id<MTL4CommandBuffer>>(entry.commandBuffer.Get()));
+            batchEntries.push_back(std::move(entry));
+            ++i;
+        }
+
+        @autoreleasepool {
+            NSRef<MTL4CommitOptions> commitOptions =
+                AcquireNSRef([[MTL4CommitOptions alloc] init]);
+            [(*commitOptions)
+                addFeedbackHandler:[queue = Ref<Queue>(this), pendingSerial,
+                                    isFinalBatch](id<MTL4CommitFeedback> feedback) {
+                    DeviceBase* dev = queue->GetDevice();
+                    if (isFinalBatch) {
+                        TRACE_EVENT_END(DAWN_TRACE_CATEGORY("gpu_work"),
+                                        perfetto::NamedTrack("DeviceMTL::CommandBuffer",
+                                                             uint64_t{pendingSerial}));
+                        auto deviceState = dev->GetState();
+                        DAWN_CHECK(deviceState == DeviceBase::State::Alive ||
+                                   deviceState == DeviceBase::State::Disconnecting);
+                    }
+
+                    NSError* error = feedback.error;
+                    if (error != nil) [[unlikely]] {
+                        std::string executionError =
+                            absl::StrFormat("Metal 4 commit failed: %s (domain=%s, code=%ld)",
+                                            [[error localizedDescription] UTF8String],
+                                            [[error domain] UTF8String], error.code);
+                        queue->SetExecutionError(std::move(executionError));
+                        dev->SetDisconnectingIfAlive();
+                    }
+
+                    if (isFinalBatch) {
+                        queue->UpdateCompletedSerialTo(QueuePriority::Lowest, pendingSerial);
+                    }
+                }];
+
+            [mtl4Queue commit:rawCommandBuffers.data()
+                        count:rawCommandBuffers.size()
+                      options:commitOptions.Get()];
+        }
+
+        for (auto& entry : batchEntries) {
+            pool->ReleaseAfterSerial(
+                NSPRef<id<MTL4CommandAllocator>>(
+                    static_cast<id<MTL4CommandAllocator>>(entry.allocator.Get())),
+                NSPRef<id<MTL4CommandBuffer>>(
+                    static_cast<id<MTL4CommandBuffer>>(entry.commandBuffer.Get())),
+                pendingSerial);
+        }
+    }
+
+    DAWN_ASSERT(mSharedFence);
+    [mtl4Queue signalEvent:mSharedFence->GetMTLSharedEvent()
+                     value:static_cast<uint64_t>(pendingSerial)];
+
+    IncrementLastSubmittedCommandSerial();
+    UpdateCommandsScheduledEvents(pendingSerial);
+    return {};
+}
+#endif
+
 MaybeError Queue::SubmitPendingCommandBuffer() {
+#if DAWN_METAL4_ENABLED
+    if (ToBackend(GetDevice())->UseMetal4()) {
+        if (@available(macOS 26.0, iOS 26.0, tvOS 26.0, visionOS 26.0, *)) {
+            return SubmitPendingCommandBufferMTL4();
+        }
+    }
+#endif
+
     // Ensure that if there's been an error, we never try to submit anything. This is also where
     // we propagate the device loss and error message from a Metal command buffer execution error
     // (for example when this is called by Tick(), which happens even if nothing is pending).
@@ -377,6 +620,22 @@ ResultOrUnknownError<Ref<SharedFence>> Queue::GetOrCreateSharedFence() {
 
 MaybeError Queue::SubmitImpl(Span<CommandBufferBase* const> commands) {
     @autoreleasepool {
+#if DAWN_METAL4_ENABLED
+        if (ToBackend(GetDevice())->UseMetal4()) {
+            if (@available(macOS 26.0, iOS 26.0, tvOS 26.0, visionOS 26.0, *)) {
+                CommandRecordingContextMTL4* commandContext = GetPendingCommandContextMTL4();
+                {
+                    TRACE_EVENT(DAWN_TRACE_CATEGORY("recording"),
+                                "CommandBufferMTL4::RecordCommands");
+                    for (CommandBufferBase* commandBuffer : commands) {
+                        DAWN_TRY(ToBackend(commandBuffer)->RecordCommandsMTL4(commandContext));
+                    }
+                }
+                return SubmitPendingCommandBufferMTL4();
+            }
+        }
+#endif
+
         CommandRecordingContext* commandContext = GetPendingCommandContext();
 
         {
@@ -393,6 +652,11 @@ MaybeError Queue::SubmitImpl(Span<CommandBufferBase* const> commands) {
 }
 
 bool Queue::HasPendingCommands() const {
+#if DAWN_METAL4_ENABLED
+    if (mCommandContextMTL4 != nullptr) {
+        return mCommandContextMTL4->NeedsSubmit();
+    }
+#endif
     return mCommandContext.NeedsSubmit();
 }
 
@@ -407,6 +671,14 @@ ResultOrError<ExecutionSerial> Queue::CheckAndUpdateCompletedSerials() {
 }
 
 void Queue::ForceEventualFlushOfCommands() {
+#if DAWN_METAL4_ENABLED
+    if (mCommandContextMTL4 != nullptr) {
+        if (mCommandContextMTL4->WasUsed()) {
+            mCommandContextMTL4->SetNeedsSubmit();
+        }
+        return;
+    }
+#endif
     if (mCommandContext.WasUsed()) {
         mCommandContext.SetNeedsSubmit();
     }

@@ -35,6 +35,7 @@
 #include "src/dawn/native/metal/SamplerMTL.h"
 #include "src/dawn/native/metal/TextureMTL.h"
 #include "src/dawn/native/metal/UtilsMetal.h"
+#include "src/dawn/native/metal/mtl4/ResidencyManagerMTL4.h"
 
 namespace dawn::native::metal {
 
@@ -51,7 +52,17 @@ ResultOrError<Ref<BindGroup>> BindGroup::Create(
 BindGroup::BindGroup(Device* device, const UnpackedPtr<BindGroupDescriptor>& descriptor)
     : BindGroupBase(this, device, descriptor) {}
 
-BindGroup::~BindGroup() = default;
+BindGroup::~BindGroup() {
+#if DAWN_METAL4_ENABLED
+    if (mArgumentBuffer != nil) {
+        if (@available(macOS 26.0, iOS 26.0, tvOS 26.0, visionOS 26.0, *)) {
+            if (auto* residency = ToBackend(GetDevice())->GetResidencyManagerMTL4()) {
+                residency->RemoveAllocationDeferred(mArgumentBuffer.Get());
+            }
+        }
+    }
+#endif
+}
 
 MaybeError BindGroup::InitializeImpl() {
     auto* device = ToBackend(GetDevice());
@@ -69,9 +80,13 @@ MaybeError BindGroup::InitializeImpl() {
 
         // TODO(crbug.com/477311786): The argument buffers should probably work in some kind of pool
         // instead of being allocated here
+        MTLResourceOptions options = 0;
+        if (device->UseMetal4()) {
+            options |= MTLResourceHazardTrackingModeUntracked;
+        }
         mArgumentBuffer =
             AcquireNSPRef([device->GetMTLDevice() newBufferWithLength:argumentBufferLength
-                                                              options:0]);
+                                                              options:options]);
         [**encoder setArgumentBuffer:*mArgumentBuffer offset:0];
 
         for (BindingIndex bindingIndex : Range(layout->GetBindingCount())) {
@@ -118,6 +133,16 @@ MaybeError BindGroup::InitializeImpl() {
                 [](const ExternalTextureBindingInfo&) { DAWN_UNREACHABLE(); });
         }
     });
+
+#if DAWN_METAL4_ENABLED
+    if (device->UseMetal4() && mArgumentBuffer != nil) {
+        if (@available(macOS 26.0, iOS 26.0, tvOS 26.0, visionOS 26.0, *)) {
+            if (auto* residency = device->GetResidencyManagerMTL4()) {
+                residency->AddAllocation(mArgumentBuffer.Get());
+            }
+        }
+    }
+#endif
 
     return {};
 }

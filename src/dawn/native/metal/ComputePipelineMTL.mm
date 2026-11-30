@@ -110,6 +110,20 @@ void ComputePipeline::Encode(id<MTLComputeCommandEncoder> encoder) {
     }
 }
 
+#if DAWN_METAL4_ENABLED
+void ComputePipeline::EncodeMTL4(id<MTL4ComputeCommandEncoder> encoder) {
+    [encoder setComputePipelineState:mMtlComputePipelineState.Get()];
+    for (size_t i = 0; i < mWorkgroupAllocations.size(); ++i) {
+        if (mWorkgroupAllocations[i] == 0) {
+            continue;
+        }
+        // Size must be a multiple of 16 bytes.
+        uint32_t rounded = Align<uint32_t>(mWorkgroupAllocations[i], 16);
+        [encoder setThreadgroupMemoryLength:rounded atIndex:i];
+    }
+}
+#endif
+
 MTLSize ComputePipeline::GetLocalWorkGroupSize() const {
     return ToMTLSize(GetWorkgroupSize());
 }

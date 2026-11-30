@@ -35,6 +35,7 @@
 #include "src/dawn/native/metal/QueueMTL.h"
 #include "src/dawn/native/metal/TextureMTL.h"
 #include "src/dawn/native/metal/UtilsMetal.h"
+#include "src/dawn/native/metal/mtl4/CommandRecordingContextMTL4.h"
 
 namespace dawn::native::metal {
 
@@ -86,6 +87,14 @@ MaybeError SwapChain::Initialize(SwapChainBase* previousSwapChain) {
     [*mLayer setDisplaySyncEnabled:(GetPresentMode() != wgpu::PresentMode::Immediate)];
 #endif  // DAWN_PLATFORM_IS(MACOS)
 
+#if DAWN_METAL4_ENABLED
+    if (ToBackend(GetDevice())->UseMetal4()) {
+        if (@available(macOS 26.0, iOS 26.0, tvOS 26.0, visionOS 26.0, *)) {
+            ToBackend(GetDevice()->GetQueue())->AddResidencySetMTL4((*mLayer).residencySet);
+        }
+    }
+#endif
+
     // There is no way to control Fifo vs. Mailbox in Metal.
 
     return {};
@@ -95,9 +104,16 @@ MaybeError SwapChain::PresentImpl() {
     DAWN_ASSERT(mCurrentDrawable != nullptr);
 
     Queue* queue = ToBackend(GetDevice()->GetQueue());
-    CommandRecordingContext* commandContext = queue->GetPendingCommandContext();
-    [commandContext->GetCommands() presentDrawable:*mCurrentDrawable];
-    DAWN_TRY(queue->SubmitPendingCommandBuffer());
+#if DAWN_METAL4_ENABLED
+    if (ToBackend(GetDevice())->UseMetal4()) {
+        DAWN_TRY(queue->PresentDrawableMTL4(*mCurrentDrawable));
+    } else
+#endif
+    {
+        CommandRecordingContext* commandContext = queue->GetPendingCommandContext();
+        [commandContext->GetCommands() presentDrawable:*mCurrentDrawable];
+        DAWN_TRY(queue->SubmitPendingCommandBuffer());
+    }
 
     mTexture->APIDestroy();
     mTexture = nullptr;
@@ -119,6 +135,16 @@ ResultOrError<SwapChainTextureInfo> SwapChain::GetCurrentTextureImpl() {
             return info;
         }
 
+#if DAWN_METAL4_ENABLED
+        if (ToBackend(GetDevice())->UseMetal4()) {
+            if (@available(macOS 26.0, iOS 26.0, tvOS 26.0, visionOS 26.0, *)) {
+                ToBackend(GetDevice()->GetQueue())
+                    ->GetPendingCommandContextMTL4(QueueBase::SubmitMode::Passive)
+                    ->WaitForDrawable(*mCurrentDrawable);
+            }
+        }
+#endif
+
         TextureDescriptor textureDesc = GetSwapChainBaseTextureDescriptor(this);
 
         mTexture = Texture::CreateWrapping(ToBackend(GetDevice()), Unpack(&textureDesc),
@@ -134,6 +160,14 @@ ResultOrError<SwapChainTextureInfo> SwapChain::GetCurrentTextureImpl() {
 
 void SwapChain::DetachFromSurfaceImpl() {
     DAWN_ASSERT((mTexture == nullptr) == (mCurrentDrawable == nullptr));
+
+#if DAWN_METAL4_ENABLED
+    if (mLayer != nullptr && ToBackend(GetDevice())->UseMetal4()) {
+        if (@available(macOS 26.0, iOS 26.0, tvOS 26.0, visionOS 26.0, *)) {
+            ToBackend(GetDevice()->GetQueue())->RemoveResidencySetMTL4((*mLayer).residencySet);
+        }
+    }
+#endif
 
     if (mTexture != nullptr) {
         mTexture->APIDestroy();

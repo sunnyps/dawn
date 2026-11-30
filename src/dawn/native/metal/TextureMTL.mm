@@ -44,6 +44,9 @@
 #include "src/dawn/native/metal/SharedFenceMTL.h"
 #include "src/dawn/native/metal/SharedTextureMemoryMTL.h"
 #include "src/dawn/native/metal/UtilsMetal.h"
+#include "src/dawn/native/metal/mtl4/BarrierTrackerMTL4.h"
+#include "src/dawn/native/metal/mtl4/CommandRecordingContextMTL4.h"
+#include "src/dawn/native/metal/mtl4/ResidencyManagerMTL4.h"
 #include "src/utils/platform.h"
 
 namespace dawn::native::metal {
@@ -241,6 +244,9 @@ NSRef<MTLTextureDescriptor> Texture::CreateMetalTextureDescriptor() const {
         [ToBackend(GetDevice())->GetMTLDevice() supportsFamily:MTLGPUFamilyApple2]) {
         mtlDesc.storageMode = MTLStorageModeMemoryless;
     }
+    if (ToBackend(GetDevice())->UseMetal4()) {
+        mtlDesc.hazardTrackingMode = MTLHazardTrackingModeUntracked;
+    }
 
     // Choose the correct MTLTextureType and paper over differences in how the array layer count
     // is specified.
@@ -287,13 +293,35 @@ ResultOrError<Ref<Texture>> Texture::Create(Device* device,
     DAWN_TRY(texture->InitializeAsInternalTexture(descriptor));
 
     if (device->IsToggleEnabled(Toggle::NonzeroClearResourcesOnCreationForTesting)) {
-        DAWN_TRY(texture->ClearTexture(ToBackend(device->GetQueue())->GetPendingCommandContext(),
-                                       texture->GetAllSubresources(),
-                                       TextureBase::ClearValue::NonZero));
+#if DAWN_METAL4_ENABLED
+        if (device->UseMetal4()) {
+            if (@available(macOS 26.0, iOS 26.0, tvOS 26.0, visionOS 26.0, *)) {
+                DAWN_TRY(texture->ClearTextureMTL4(
+                    ToBackend(device->GetQueue())->GetPendingCommandContextMTL4(),
+                    texture->GetAllSubresources(), TextureBase::ClearValue::NonZero));
+            }
+        } else
+#endif
+        {
+            DAWN_TRY(texture->ClearTexture(
+                ToBackend(device->GetQueue())->GetPendingCommandContext(),
+                texture->GetAllSubresources(), TextureBase::ClearValue::NonZero));
+        }
     } else if (texture->ShouldKeepInitialized()) {
-        DAWN_TRY(texture->ClearTexture(ToBackend(device->GetQueue())->GetPendingCommandContext(),
-                                       texture->GetAllSubresources(),
-                                       TextureBase::ClearValue::Zero));
+#if DAWN_METAL4_ENABLED
+        if (device->UseMetal4()) {
+            if (@available(macOS 26.0, iOS 26.0, tvOS 26.0, visionOS 26.0, *)) {
+                DAWN_TRY(texture->ClearTextureMTL4(
+                    ToBackend(device->GetQueue())->GetPendingCommandContextMTL4(),
+                    texture->GetAllSubresources(), TextureBase::ClearValue::Zero));
+            }
+        } else
+#endif
+        {
+            DAWN_TRY(texture->ClearTexture(
+                ToBackend(device->GetQueue())->GetPendingCommandContext(),
+                texture->GetAllSubresources(), TextureBase::ClearValue::Zero));
+        }
     }
 
     return texture;
@@ -369,6 +397,21 @@ MaybeError Texture::InitializeAsInternalTexture(const UnpackedPtr<TextureDescrip
         }
     }
 
+#if DAWN_METAL4_ENABLED
+    if (device->UseMetal4()) {
+        if (@available(macOS 26.0, iOS 26.0, tvOS 26.0, visionOS 26.0, *)) {
+            if (auto* residency = device->GetResidencyManagerMTL4()) {
+                for (const auto& planeTex : mMtlPlaneTextures) {
+                    if (planeTex != nil && [*planeTex storageMode] != MTLStorageModeMemoryless) {
+                        residency->AddAllocation(planeTex.Get());
+                        mRegisteredInResidencyMTL4 = true;
+                    }
+                }
+            }
+        }
+    }
+#endif
+
     SetLabelImpl();
 
     return {};
@@ -399,6 +442,22 @@ MaybeError Texture::InitializeFromSharedTextureMemory(
     mMtlFormat = memory->GetMtlPixelFormat();
     mMtlPlaneTextures = memory->GetMtlPlaneTextures();
 
+#if DAWN_METAL4_ENABLED
+    Device* device = ToBackend(GetDevice());
+    if (device->UseMetal4()) {
+        if (@available(macOS 26.0, iOS 26.0, tvOS 26.0, visionOS 26.0, *)) {
+            if (auto* residency = device->GetResidencyManagerMTL4()) {
+                for (const auto& planeTex : mMtlPlaneTextures) {
+                    if (planeTex != nil) {
+                        residency->AddAllocation(planeTex.Get());
+                        mRegisteredInResidencyMTL4 = true;
+                    }
+                }
+            }
+        }
+    }
+#endif
+
     SetLabelImpl();
 
     return {};
@@ -418,8 +477,25 @@ void Texture::SynchronizeTextureBeforeUse(CommandRecordingContext* commandContex
     mLastSharedTextureMemoryUsageSerial = GetDevice()->GetQueue()->GetPendingCommandSerial();
 }
 
+#if DAWN_METAL4_ENABLED
+void Texture::SynchronizeTextureBeforeUseMTL4(CommandRecordingContextMTL4* commandContext) {
+    SharedTextureMemoryBase::PendingFenceList fences;
+    SharedResourceMemoryContents* contents = GetSharedResourceMemoryContents();
+    if (contents != nullptr) {
+        contents->AcquirePendingFences(&fences);
+    }
+    for (const auto& fence : fences) {
+        commandContext->WaitForSharedEvent(ToBackend(fence.object)->GetMTLSharedEvent(),
+                                           fence.signaledValue);
+    }
+
+    mLastSharedTextureMemoryUsageSerial = GetDevice()->GetQueue()->GetPendingCommandSerial();
+}
+#endif
+
 Texture::Texture(DeviceBase* dev, const UnpackedPtr<TextureDescriptor>& desc)
-    : TextureBase(dev, desc) {}
+    : TextureBase(dev, desc),
+      mSubresourceSyncStatesMTL4(GetFormat().aspects, GetArrayLayers(), GetNumMipLevels()) {}
 
 Texture::~Texture() {}
 
@@ -432,6 +508,20 @@ void Texture::DestroyImpl(DestroyReason reason) {
     //   is implicitly destroyed. This case is thread-safe because there are no
     //   other threads using the texture since there are no other live refs.
     TextureBase::DestroyImpl(reason);
+#if DAWN_METAL4_ENABLED
+    if (mRegisteredInResidencyMTL4) {
+        if (@available(macOS 26.0, iOS 26.0, tvOS 26.0, visionOS 26.0, *)) {
+            if (auto* residency = ToBackend(GetDevice())->GetResidencyManagerMTL4()) {
+                for (const auto& planeTex : mMtlPlaneTextures) {
+                    if (planeTex != nil) {
+                        residency->RemoveAllocationDeferred(planeTex.Get());
+                    }
+                }
+            }
+        }
+        mRegisteredInResidencyMTL4 = false;
+    }
+#endif
     mMtlPlaneTextures.clear();
     mIOSurface = nullptr;
 }
@@ -764,6 +854,239 @@ MaybeError Texture::EnsureSubresourceContentInitialized(CommandRecordingContext*
     }
     return {};
 }
+
+#if DAWN_METAL4_ENABLED
+MaybeError Texture::ClearTextureMTL4(CommandRecordingContextMTL4* commandContext,
+                                     const SubresourceRange& range,
+                                     TextureBase::ClearValue clearValue) {
+    Device* device = ToBackend(GetDevice());
+    const uint8_t clearColor = (clearValue == TextureBase::ClearValue::Zero) ? 0 : 1;
+    const double dClearColor = (clearValue == TextureBase::ClearValue::Zero) ? 0.0 : 1.0;
+
+    if ((mMtlUsage & MTLTextureUsageRenderTarget) != 0) {
+        DAWN_ASSERT(GetFormat().IsRenderable());
+
+        auto EncodeEmptyPassMTL4 = [&](MTL4RenderPassDescriptor* desc,
+                                       const SubresourceRange& clearedRange) -> MaybeError {
+            id<MTL4RenderCommandEncoder> renderEnc;
+            DAWN_TRY_ASSIGN(renderEnc, commandContext->BeginRender(desc));
+            mtl4::PendingBarriers barriers;
+            mSubresourceSyncStatesMTL4.Update(
+                clearedRange, [&](const SubresourceRange&, mtl4::ResourceSyncState* state) {
+                    mtl4::TransitionResourceSyncState(state, commandContext->GetCurrentEncoderId(),
+                                                      mtl4::Metal4Stages::None,
+                                                      mtl4::Metal4Stages::Fragment, &barriers);
+                });
+            mtl4::EmitBarriers(renderEnc, barriers);
+            commandContext->EndRender();
+            return {};
+        };
+
+        if (GetFormat().HasDepthOrStencil()) {
+            for (uint32_t level = range.baseMipLevel; level < range.baseMipLevel + range.levelCount;
+                 ++level) {
+                for (uint32_t arrayLayer = range.baseArrayLayer;
+                     arrayLayer < range.baseArrayLayer + range.layerCount; ++arrayLayer) {
+                    SubresourceRange subRange =
+                        SubresourceRange::SingleMipAndLayer(level, arrayLayer, range.aspects);
+                    if (clearValue == TextureBase::ClearValue::Zero &&
+                        IsSubresourceContentInitialized(subRange)) {
+                        continue;
+                    }
+
+                    NSRef<MTL4RenderPassDescriptor> descriptorRef =
+                        AcquireNSRef([[MTL4RenderPassDescriptor alloc] init]);
+                    MTL4RenderPassDescriptor* descriptor = descriptorRef.Get();
+                    Aspect clearedAspects = Aspect::None;
+
+                    for (Aspect aspect : IterateEnumMask(range.aspects)) {
+                        if (clearValue == TextureBase::ClearValue::Zero &&
+                            IsSubresourceContentInitialized(
+                                SubresourceRange::SingleMipAndLayer(level, arrayLayer, aspect))) {
+                            continue;
+                        }
+                        clearedAspects |= aspect;
+                        switch (aspect) {
+                            case Aspect::Depth:
+                                descriptor.depthAttachment.texture = GetMTLTexture(aspect);
+                                descriptor.depthAttachment.level = level;
+                                descriptor.depthAttachment.slice = arrayLayer;
+                                descriptor.depthAttachment.loadAction = MTLLoadActionClear;
+                                descriptor.depthAttachment.storeAction = MTLStoreActionStore;
+                                descriptor.depthAttachment.clearDepth = dClearColor;
+                                break;
+                            case Aspect::Stencil:
+                                descriptor.stencilAttachment.texture = GetMTLTexture(aspect);
+                                descriptor.stencilAttachment.level = level;
+                                descriptor.stencilAttachment.slice = arrayLayer;
+                                descriptor.stencilAttachment.loadAction = MTLLoadActionClear;
+                                descriptor.stencilAttachment.storeAction = MTLStoreActionStore;
+                                descriptor.stencilAttachment.clearStencil =
+                                    static_cast<uint32_t>(clearColor);
+                                break;
+                            default:
+                                DAWN_UNREACHABLE();
+                        }
+                    }
+
+                    if (clearedAspects != Aspect::None) {
+                        DAWN_TRY(EncodeEmptyPassMTL4(
+                            descriptor,
+                            SubresourceRange::SingleMipAndLayer(level, arrayLayer, clearedAspects)));
+                    }
+                }
+            }
+        } else if (GetFormat().IsMultiPlanar()) {
+            for (Aspect aspect : IterateEnumMask(range.aspects)) {
+                SubresourceRange subRange = SubresourceRange::SingleMipAndLayer(0, 0, aspect);
+                if (clearValue == TextureBase::ClearValue::Zero &&
+                    IsSubresourceContentInitialized(subRange)) {
+                    continue;
+                }
+
+                NSRef<MTL4RenderPassDescriptor> descriptorRef =
+                    AcquireNSRef([[MTL4RenderPassDescriptor alloc] init]);
+                MTL4RenderPassDescriptor* descriptor = descriptorRef.Get();
+                descriptor.colorAttachments[0].texture = GetMTLTexture(aspect);
+                descriptor.colorAttachments[0].loadAction = MTLLoadActionClear;
+                descriptor.colorAttachments[0].storeAction = MTLStoreActionStore;
+                descriptor.colorAttachments[0].clearColor =
+                    MTLClearColorMake(dClearColor, dClearColor, dClearColor, dClearColor);
+
+                DAWN_TRY(EncodeEmptyPassMTL4(descriptor, subRange));
+            }
+        } else {
+            DAWN_ASSERT(GetFormat().IsColor());
+            for (uint32_t level = range.baseMipLevel; level < range.baseMipLevel + range.levelCount;
+                 ++level) {
+                NSRef<MTL4RenderPassDescriptor> descriptor;
+                uint32_t attachment = 0;
+                uint32_t batchFirstLayer = range.baseArrayLayer;
+                uint32_t batchLastLayer = range.baseArrayLayer;
+
+                uint32_t depth = GetMipLevelSingleSubresourceVirtualSize(level, Aspect::Color)
+                                     .depthOrArrayLayers;
+
+                for (uint32_t arrayLayer = range.baseArrayLayer;
+                     arrayLayer < range.baseArrayLayer + range.layerCount; ++arrayLayer) {
+                    if (clearValue == TextureBase::ClearValue::Zero &&
+                        IsSubresourceContentInitialized(SubresourceRange::SingleMipAndLayer(
+                            level, arrayLayer, Aspect::Color))) {
+                        continue;
+                    }
+
+                    for (uint32_t z = 0; z < depth; ++z) {
+                        if (descriptor == nullptr) {
+                            descriptor = AcquireNSRef([[MTL4RenderPassDescriptor alloc] init]);
+                            batchFirstLayer = arrayLayer;
+                        }
+                        batchLastLayer = arrayLayer;
+
+                        [*descriptor colorAttachments][attachment].texture =
+                            GetMTLTexture(Aspect::Color);
+                        [*descriptor colorAttachments][attachment].loadAction = MTLLoadActionClear;
+                        [*descriptor colorAttachments][attachment].storeAction =
+                            MTLStoreActionStore;
+                        [*descriptor colorAttachments][attachment].clearColor =
+                            MTLClearColorMake(dClearColor, dClearColor, dClearColor, dClearColor);
+                        [*descriptor colorAttachments][attachment].level = level;
+                        [*descriptor colorAttachments][attachment].slice = arrayLayer;
+                        [*descriptor colorAttachments][attachment].depthPlane = z;
+
+                        attachment++;
+                        if (attachment == kMaxColorAttachments) {
+                            attachment = 0;
+                            SubresourceRange batchRange(
+                                Aspect::Color,
+                                {batchFirstLayer, batchLastLayer - batchFirstLayer + 1},
+                                {level, 1});
+                            DAWN_TRY(EncodeEmptyPassMTL4(descriptor.Get(), batchRange));
+                            descriptor = nullptr;
+                        }
+                    }
+                }
+
+                if (descriptor != nullptr) {
+                    SubresourceRange batchRange(
+                        Aspect::Color, {batchFirstLayer, batchLastLayer - batchFirstLayer + 1},
+                        {level, 1});
+                    DAWN_TRY(EncodeEmptyPassMTL4(descriptor.Get(), batchRange));
+                }
+            }
+        }
+        return {};
+    }
+
+    DAWN_ASSERT(!IsMultisampledTexture());
+    for (Aspect aspect : IterateEnumMask(range.aspects)) {
+        const TypedTexelBlockInfo& blockInfo = GetFormat().GetAspectInfo(aspect).block;
+        BlockExtent3D largestMipSize = blockInfo.ToBlock(
+            GetMipLevelSingleSubresourcePhysicalSize(range.baseMipLevel, aspect));
+        BlockCount uploadBlocks =
+            largestMipSize.width * largestMipSize.height * largestMipSize.depthOrArrayLayers;
+        uint64_t largestMipBytesPerRow = blockInfo.ToBytes(largestMipSize.width);
+        uint64_t largestMipBytesPerImage =
+            blockInfo.ToBytes(largestMipSize.width * largestMipSize.height);
+        uint64_t uploadSize = blockInfo.ToBytes(uploadBlocks);
+
+        DAWN_TRY(device->GetDynamicUploader()->WithUploadReservation(
+            uploadSize, blockInfo.byteSize, [&](UploadReservation reservation) -> MaybeError {
+                std::ranges::fill(reservation.mappedData, std::byte(clearColor));
+
+                Buffer* srcBuffer = ToBackend(reservation.buffer);
+                id<MTL4ComputeCommandEncoder> encoder;
+                DAWN_TRY_ASSIGN(encoder, commandContext->EnsureCompute());
+                mtl4::TransitionBufferForCopy(encoder, commandContext->GetCurrentEncoderId(),
+                                              srcBuffer, /*isWrite=*/false);
+                mtl4::TransitionTextureForCopy(encoder, commandContext->GetCurrentEncoderId(), this,
+                                               range, /*isWrite=*/true);
+
+                id<MTLBuffer> buffer = srcBuffer->GetMTLBuffer();
+                for (uint32_t level = range.baseMipLevel;
+                     level < range.baseMipLevel + range.levelCount; ++level) {
+                    Extent3D virtualSize = GetMipLevelSingleSubresourceVirtualSize(level, aspect);
+                    for (uint32_t arrayLayer = range.baseArrayLayer;
+                         arrayLayer < range.baseArrayLayer + range.layerCount; ++arrayLayer) {
+                        if (clearValue == TextureBase::ClearValue::Zero &&
+                            IsSubresourceContentInitialized(SubresourceRange::SingleMipAndLayer(
+                                level, arrayLayer, aspect))) {
+                            continue;
+                        }
+
+                        MTLBlitOption blitOption = ComputeMTLBlitOption(aspect);
+                        [encoder copyFromBuffer:buffer
+                                   sourceOffset:reservation.offsetInBuffer
+                              sourceBytesPerRow:largestMipBytesPerRow
+                            sourceBytesPerImage:largestMipBytesPerImage
+                                     sourceSize:MTLSizeMake(virtualSize.width, virtualSize.height,
+                                                            virtualSize.depthOrArrayLayers)
+                                      toTexture:GetMTLTexture(aspect)
+                               destinationSlice:arrayLayer
+                               destinationLevel:level
+                              destinationOrigin:MTLOriginMake(0, 0, 0)
+                                        options:blitOption];
+                    }
+                }
+                return {};
+            }));
+    }
+    return {};
+}
+
+MaybeError Texture::EnsureSubresourceContentInitializedMTL4(
+    CommandRecordingContextMTL4* commandContext,
+    const SubresourceRange& range) {
+    if (!GetDevice()->IsToggleEnabled(Toggle::LazyClearResourceOnFirstUse)) {
+        return {};
+    }
+    if (!IsSubresourceContentInitialized(range)) {
+        DAWN_TRY(ClearTextureMTL4(commandContext, range, TextureBase::ClearValue::Zero));
+        SetIsSubresourceContentInitialized(true, range);
+        GetDevice()->IncrementLazyClearCountForTesting();
+    }
+    return {};
+}
+#endif
 
 // static
 ResultOrError<Ref<TextureView>> TextureView::Create(

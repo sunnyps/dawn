@@ -510,6 +510,12 @@ void RenderPipeline::Encode(id<MTLRenderCommandEncoder> encoder) {
     [encoder setRenderPipelineState:mMtlRenderPipelineState.Get()];
 }
 
+#if DAWN_METAL4_ENABLED
+void RenderPipeline::EncodeMTL4(id<MTL4RenderCommandEncoder> encoder) {
+    [encoder setRenderPipelineState:mMtlRenderPipelineState.Get()];
+}
+#endif
+
 id<MTLDepthStencilState> RenderPipeline::GetMTLDepthStencilState() {
     return mMtlDepthStencilState.Get();
 }

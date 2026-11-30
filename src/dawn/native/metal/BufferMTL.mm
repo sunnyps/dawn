@@ -37,6 +37,9 @@
 #include "src/dawn/native/metal/DeviceMTL.h"
 #include "src/dawn/native/metal/QueueMTL.h"
 #include "src/dawn/native/metal/UtilsMetal.h"
+#include "src/dawn/native/metal/mtl4/BarrierTrackerMTL4.h"
+#include "src/dawn/native/metal/mtl4/CommandRecordingContextMTL4.h"
+#include "src/dawn/native/metal/mtl4/ResidencyManagerMTL4.h"
 #include "src/utils/compiler.h"
 #include "src/utils/platform.h"
 
@@ -120,12 +123,26 @@ MaybeError Buffer::Initialize(bool mappedAtCreation) {
         return DAWN_OUT_OF_MEMORY_ERROR("Buffer allocation is too large");
     }
 
+    Device* device = ToBackend(GetDevice());
+    if (device->UseMetal4()) {
+        storageMode |= MTLResourceHazardTrackingModeUntracked;
+    }
+
     mAllocatedSize = currentSize;
-    mMtlBuffer.Acquire([ToBackend(GetDevice())->GetMTLDevice() newBufferWithLength:currentSize
-                                                                           options:storageMode]);
+    mMtlBuffer.Acquire([device->GetMTLDevice() newBufferWithLength:currentSize
+                                                           options:storageMode]);
     if (mMtlBuffer == nullptr) {
         return DAWN_OUT_OF_MEMORY_ERROR("Buffer allocation failed");
     }
+#if DAWN_METAL4_ENABLED
+    if (device->UseMetal4()) {
+        if (@available(macOS 26.0, iOS 26.0, tvOS 26.0, visionOS 26.0, *)) {
+            if (auto* residency = device->GetResidencyManagerMTL4()) {
+                residency->AddAllocation(mMtlBuffer.Get());
+            }
+        }
+    }
+#endif
     SetLabelImpl();
 
     // The buffers with mappedAtCreation == true will be initialized in
@@ -133,9 +150,20 @@ MaybeError Buffer::Initialize(bool mappedAtCreation) {
     if (GetDevice()->IsToggleEnabled(Toggle::NonzeroClearResourcesOnCreationForTesting) &&
         !mappedAtCreation) {
         auto scopedUseDuringCreation = UseInternal();
-        CommandRecordingContext* commandContext =
-            ToBackend(GetDevice()->GetQueue())->GetPendingCommandContext();
-        ClearBuffer(commandContext, uint8_t{1});
+#if DAWN_METAL4_ENABLED
+        if (device->UseMetal4()) {
+            if (@available(macOS 26.0, iOS 26.0, tvOS 26.0, visionOS 26.0, *)) {
+                DAWN_TRY(ClearBufferMTL4(
+                    ToBackend(GetDevice()->GetQueue())->GetPendingCommandContextMTL4(),
+                    uint8_t{1}));
+            }
+        } else
+#endif
+        {
+            CommandRecordingContext* commandContext =
+                ToBackend(GetDevice()->GetQueue())->GetPendingCommandContext();
+            ClearBuffer(commandContext, uint8_t{1});
+        }
     }
 
     // Initialize the padding bytes to zero.
@@ -146,9 +174,20 @@ MaybeError Buffer::Initialize(bool mappedAtCreation) {
             uint64_t clearOffset = GetAllocatedSize() - clearSize;
 
             auto scopedUseDuringCreation = UseInternal();
-            CommandRecordingContext* commandContext =
-                ToBackend(GetDevice()->GetQueue())->GetPendingCommandContext();
-            ClearBuffer(commandContext, 0, clearOffset, clearSize);
+#if DAWN_METAL4_ENABLED
+            if (device->UseMetal4()) {
+                if (@available(macOS 26.0, iOS 26.0, tvOS 26.0, visionOS 26.0, *)) {
+                    DAWN_TRY(ClearBufferMTL4(
+                        ToBackend(GetDevice()->GetQueue())->GetPendingCommandContextMTL4(), 0,
+                        clearOffset, clearSize));
+                }
+            } else
+#endif
+            {
+                CommandRecordingContext* commandContext =
+                    ToBackend(GetDevice()->GetQueue())->GetPendingCommandContext();
+                ClearBuffer(commandContext, 0, clearOffset, clearSize);
+            }
         }
     }
     return {};
@@ -170,15 +209,30 @@ MaybeError Buffer::InitializeHostMapped(const BufferHostMappedPointer* hostMappe
             [callback, userdata]() { callback(userdata); });
     };
 
-    mMtlBuffer.Acquire([ToBackend(GetDevice())->GetMTLDevice()
-        newBufferWithBytesNoCopy:hostMappedDesc->pointer
-                          length:GetSize()
-                         options:MTLResourceCPUCacheModeDefaultCache
-                     deallocator:dispose]);
+    Device* device = ToBackend(GetDevice());
+    MTLResourceOptions options = MTLResourceCPUCacheModeDefaultCache;
+    if (device->UseMetal4()) {
+        options |= MTLResourceHazardTrackingModeUntracked;
+    }
+
+    mMtlBuffer.Acquire([device->GetMTLDevice() newBufferWithBytesNoCopy:hostMappedDesc->pointer
+                                                                 length:GetSize()
+                                                                options:options
+                                                            deallocator:dispose]);
     if (mMtlBuffer == nil) {
         dispose(hostMappedDesc->pointer, GetSize());
         return DAWN_UNRECOVERABLE_ERROR("Buffer allocation failed");
     }
+
+#if DAWN_METAL4_ENABLED
+    if (device->UseMetal4()) {
+        if (@available(macOS 26.0, iOS 26.0, tvOS 26.0, visionOS 26.0, *)) {
+            if (auto* residency = device->GetResidencyManagerMTL4()) {
+                residency->AddAllocation(mMtlBuffer.Get());
+            }
+        }
+    }
+#endif
 
     // Data is assumed to be initialized since it is externally allocated.
     SetInitialized(true);
@@ -237,6 +291,15 @@ void Buffer::DestroyImpl(DestroyReason reason) {
     //   is implicitly destroyed. This case is thread-safe because there are no
     //   other threads using the buffer since there are no other live refs.
     BufferBase::DestroyImpl(reason);
+#if DAWN_METAL4_ENABLED
+    if (mMtlBuffer != nil) {
+        if (@available(macOS 26.0, iOS 26.0, tvOS 26.0, visionOS 26.0, *)) {
+            if (auto* residency = ToBackend(GetDevice())->GetResidencyManagerMTL4()) {
+                residency->RemoveAllocationDeferred(mMtlBuffer.Get());
+            }
+        }
+    }
+#endif
     mMtlBuffer = nullptr;
 }
 
@@ -305,6 +368,75 @@ void Buffer::ClearBuffer(CommandRecordingContext* commandContext,
                                        range:NSMakeRange(offset, size)
                                        value:clearValue];
 }
+
+#if DAWN_METAL4_ENABLED
+ResultOrError<bool> Buffer::EnsureDataInitializedMTL4(CommandRecordingContextMTL4* commandContext) {
+    if (!NeedsInitialization()) {
+        return false;
+    }
+
+    DAWN_TRY(InitializeToZeroMTL4(commandContext));
+    return true;
+}
+
+ResultOrError<bool> Buffer::EnsureDataInitializedAsDestinationMTL4(
+    CommandRecordingContextMTL4* commandContext,
+    uint64_t offset,
+    uint64_t size) {
+    if (!NeedsInitialization()) {
+        return false;
+    }
+
+    if (IsFullBufferRange(offset, size)) {
+        SetInitialized(true);
+        return false;
+    }
+
+    DAWN_TRY(InitializeToZeroMTL4(commandContext));
+    return true;
+}
+
+ResultOrError<bool> Buffer::EnsureDataInitializedAsDestinationMTL4(
+    CommandRecordingContextMTL4* commandContext,
+    const CopyTextureToBufferCmd* copy) {
+    if (!NeedsInitialization()) {
+        return false;
+    }
+
+    if (IsFullBufferOverwrittenInTextureToBufferCopy(copy)) {
+        SetInitialized(true);
+        return false;
+    }
+
+    DAWN_TRY(InitializeToZeroMTL4(commandContext));
+    return true;
+}
+
+MaybeError Buffer::InitializeToZeroMTL4(CommandRecordingContextMTL4* commandContext) {
+    DAWN_ASSERT(NeedsInitialization());
+    DAWN_TRY(ClearBufferMTL4(commandContext, uint8_t{0}));
+    SetInitialized(true);
+    GetDevice()->IncrementLazyClearCountForTesting();
+    return {};
+}
+
+MaybeError Buffer::ClearBufferMTL4(CommandRecordingContextMTL4* commandContext,
+                                   uint8_t clearValue,
+                                   uint64_t offset,
+                                   uint64_t size) {
+    DAWN_ASSERT(commandContext != nullptr);
+    size = size > 0 ? size : GetAllocatedSize();
+    DAWN_ASSERT(size > 0);
+    TrackUsage();
+
+    id<MTL4ComputeCommandEncoder> encoder;
+    DAWN_TRY_ASSIGN(encoder, commandContext->EnsureCompute());
+    mtl4::TransitionBufferForCopy(encoder, commandContext->GetCurrentEncoderId(), this,
+                                  /*isWrite=*/true);
+    [encoder fillBuffer:mMtlBuffer.Get() range:NSMakeRange(offset, size) value:clearValue];
+    return {};
+}
+#endif
 
 void Buffer::SetLabelImpl() {
     SetDebugName(GetDevice(), mMtlBuffer.Get(), "Dawn_Buffer", GetLabel());

@@ -38,11 +38,17 @@
 #include "dawn/native/MetalBackend.h"
 #include "src/dawn/common/CoreFoundationRef.h"
 #include "src/dawn/common/NSRef.h"
+#include "src/dawn/native/SubresourceStorage.h"
 #include "src/dawn/native/Texture.h"
+#include "src/dawn/native/metal/mtl4/BarrierStateMTL4.h"
+#include "src/dawn/native/metal/mtl4/Metal4Availability.h"
 
 namespace dawn::native::metal {
 
 class CommandRecordingContext;
+#if DAWN_METAL4_ENABLED
+class CommandRecordingContextMTL4;
+#endif
 class Device;
 class SharedTextureMemory;
 
@@ -74,6 +80,21 @@ class Texture final : public TextureBase {
 
     void SynchronizeTextureBeforeUse(CommandRecordingContext* commandContext);
 
+    SubresourceStorage<mtl4::ResourceSyncState>& GetSubresourceSyncStatesMTL4() {
+        return mSubresourceSyncStatesMTL4;
+    }
+    const SubresourceStorage<mtl4::ResourceSyncState>& GetSubresourceSyncStatesMTL4() const {
+        return mSubresourceSyncStatesMTL4;
+    }
+
+#if DAWN_METAL4_ENABLED
+    DAWN_METAL4_API_AVAILABLE MaybeError
+    EnsureSubresourceContentInitializedMTL4(CommandRecordingContextMTL4* commandContext,
+                                            const SubresourceRange& range);
+    DAWN_METAL4_API_AVAILABLE void SynchronizeTextureBeforeUseMTL4(
+        CommandRecordingContextMTL4* commandContext);
+#endif
+
   private:
     using TextureBase::TextureBase;
     ~Texture() override;
@@ -93,6 +114,12 @@ class Texture final : public TextureBase {
     MaybeError ClearTexture(CommandRecordingContext* commandContext,
                             const SubresourceRange& range,
                             TextureBase::ClearValue clearValue);
+#if DAWN_METAL4_ENABLED
+    DAWN_METAL4_API_AVAILABLE MaybeError ClearTextureMTL4(
+        CommandRecordingContextMTL4* commandContext,
+        const SubresourceRange& range,
+        TextureBase::ClearValue clearValue);
+#endif
 
     absl::InlinedVector<NSPRef<id<MTLTexture>>, kMaxPlanesPerFormat> mMtlPlaneTextures;
 
@@ -101,6 +128,9 @@ class Texture final : public TextureBase {
     MTLTextureUsage mMtlUsage = 0;
 
     CFRef<IOSurfaceRef> mIOSurface = nullptr;
+
+    SubresourceStorage<mtl4::ResourceSyncState> mSubresourceSyncStatesMTL4;
+    bool mRegisteredInResidencyMTL4 = false;
 };
 
 class TextureView final : public TextureViewBase {

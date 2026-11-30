@@ -32,6 +32,7 @@
 
 #include "src/dawn/common/NSRef.h"
 #include "src/dawn/native/RenderPipeline.h"
+#include "src/dawn/native/metal/mtl4/Metal4Availability.h"
 
 namespace dawn::native::metal {
 
@@ -51,6 +52,9 @@ class RenderPipeline final : public RenderPipelineBase {
     MTLCullMode GetMTLCullMode() const;
 
     void Encode(id<MTLRenderCommandEncoder> encoder);
+#if DAWN_METAL4_ENABLED
+    DAWN_METAL4_API_AVAILABLE void EncodeMTL4(id<MTL4RenderCommandEncoder> encoder);
+#endif
 
     id<MTLDepthStencilState> GetMTLDepthStencilState();
 

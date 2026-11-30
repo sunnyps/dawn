@@ -42,12 +42,18 @@
 #include "src/dawn/native/dawn_platform.h"
 #include "src/dawn/native/metal/CommandRecordingContext.h"
 #include "src/dawn/native/metal/Forward.h"
+#include "src/dawn/native/metal/mtl4/Metal4Availability.h"
 
 namespace dawn::native::metal {
 
 class FencedReferencer;
 struct KalmanInfo;
 class CounterSampleBufferAllocator;
+#if DAWN_METAL4_ENABLED
+class CommandAllocatorPoolMTL4;
+class InlineUploadBufferMTL4;
+class ResidencyManagerMTL4;
+#endif
 
 class Device final : public DeviceBase {
   public:
@@ -64,6 +70,13 @@ class Device final : public DeviceBase {
 
     id<MTLDevice> GetMTLDevice() const;
     FencedReferencer& GetFencedReferencer() const;
+
+    bool UseMetal4() const;
+#if DAWN_METAL4_ENABLED
+    ResidencyManagerMTL4* GetResidencyManagerMTL4() const;
+    CommandAllocatorPoolMTL4* GetCommandAllocatorPoolMTL4() const;
+    InlineUploadBufferMTL4* GetInlineUploadBufferMTL4() const;
+#endif
 
     MaybeError CopyFromStagingToBuffer(BufferBase* source,
                                        uint64_t sourceOffset,
@@ -174,6 +187,12 @@ class Device final : public DeviceBase {
     std::unique_ptr<CounterSampleBufferAllocator> mCounterSampleBufferAllocator;
 
     Ref<FencedReferencer> mFencedReferencer;
+
+#if DAWN_METAL4_ENABLED
+    Ref<ResidencyManagerMTL4> mResidencyManagerMTL4;
+    Ref<CommandAllocatorPoolMTL4> mCommandAllocatorPoolMTL4;
+    Ref<InlineUploadBufferMTL4> mInlineUploadBufferMTL4;
+#endif
 };
 
 }  // namespace dawn::native::metal

@@ -33,10 +33,15 @@
 #include "src/dawn/common/NSRef.h"
 #include "src/dawn/common/SerialQueue.h"
 #include "src/dawn/native/Buffer.h"
+#include "src/dawn/native/metal/mtl4/BarrierStateMTL4.h"
+#include "src/dawn/native/metal/mtl4/Metal4Availability.h"
 
 namespace dawn::native::metal {
 
 class CommandRecordingContext;
+#if DAWN_METAL4_ENABLED
+class CommandRecordingContextMTL4;
+#endif
 class Device;
 
 class Buffer final : public BufferBase {
@@ -55,6 +60,21 @@ class Buffer final : public BufferBase {
                                             uint64_t size);
     bool EnsureDataInitializedAsDestination(CommandRecordingContext* commandContext,
                                             const CopyTextureToBufferCmd* copy);
+
+    mtl4::ResourceSyncState& GetSyncStateMTL4() { return mSyncStateMTL4; }
+    const mtl4::ResourceSyncState& GetSyncStateMTL4() const { return mSyncStateMTL4; }
+
+#if DAWN_METAL4_ENABLED
+    DAWN_METAL4_API_AVAILABLE ResultOrError<bool> EnsureDataInitializedMTL4(
+        CommandRecordingContextMTL4* commandContext);
+    DAWN_METAL4_API_AVAILABLE ResultOrError<bool> EnsureDataInitializedAsDestinationMTL4(
+        CommandRecordingContextMTL4* commandContext,
+        uint64_t offset,
+        uint64_t size);
+    DAWN_METAL4_API_AVAILABLE ResultOrError<bool> EnsureDataInitializedAsDestinationMTL4(
+        CommandRecordingContextMTL4* commandContext,
+        const CopyTextureToBufferCmd* copy);
+#endif
 
     static uint64_t QueryMaxBufferLength(id<MTLDevice> mtlDevice);
 
@@ -80,7 +100,17 @@ class Buffer final : public BufferBase {
                      uint64_t offset = 0,
                      uint64_t size = 0);
 
+#if DAWN_METAL4_ENABLED
+    DAWN_METAL4_API_AVAILABLE MaybeError
+    InitializeToZeroMTL4(CommandRecordingContextMTL4* commandContext);
+    DAWN_METAL4_API_AVAILABLE MaybeError ClearBufferMTL4(CommandRecordingContextMTL4* commandContext,
+                                                         uint8_t clearValue,
+                                                         uint64_t offset = 0,
+                                                         uint64_t size = 0);
+#endif
+
     NSPRef<id<MTLBuffer>> mMtlBuffer;
+    mtl4::ResourceSyncState mSyncStateMTL4;
 };
 
 }  // namespace dawn::native::metal

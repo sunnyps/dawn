@@ -207,6 +207,7 @@ enum class Toggle {
     GLHoistConstantArrayInitializers,
     UseSpirvMaximalReconvergence,
     UseSpirvSubgroupUniformControlFlow,
+    UseMetal4,
 
     // Once all backends have been updated to be thread safe for waiting, we can remove this toggle.
     WaitIsThreadSafe,
